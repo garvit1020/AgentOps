@@ -3,12 +3,15 @@ import { useLocation } from 'react-router-dom';
 import {
   User, Github, Bell, Shield, Key, Globe, Database,
   Save, Eye, EyeOff, CheckCircle2, AlertTriangle, Trash2,
-  Copy, RefreshCw, Lock, Webhook, Bot, Settings as SettingsIcon
+  Copy, RefreshCw, Lock, Webhook, Bot, Settings as SettingsIcon, Palette
 } from 'lucide-react';
+import WebhookConfig from '../components/WebhookConfig';
+import ThemeSwitcher from '../components/ThemeSwitcher';
 
 const TABS = [
   { id: 'profile',      label: 'Profile',       icon: User },
   { id: 'integrations', label: 'Integrations',  icon: Github },
+  { id: 'appearance',   label: 'Appearance',    icon: Palette },
   { id: 'notifications',label: 'Notifications', icon: Bell },
   { id: 'security',     label: 'Security',      icon: Shield },
   { id: 'api',          label: 'API Keys',      icon: Key },
@@ -86,7 +89,7 @@ export default function Settings() {
   const [integrations, setIntegrations] = useState({
     githubToken: 'ghp_••••••••••••••••••••••••••••••••••••••••',
     groqKey:     'gsk_••••••••••••••••••••••••••••••••••••••••',
-    dockerhub:   'garvit1020',
+    dockerhub:   'your-dockerhub-user',
     k8sNamespace:'agentops',
     webhookUrl:  'http://localhost:5000/api/webhook/github',
     repoUrl:     '',
@@ -217,9 +220,22 @@ export default function Settings() {
                 </SettingRow>
               </Section>
 
+              <WebhookConfig />
+
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <SaveButton onClick={handleSave} saving={saving} />
               </div>
+            </div>
+          )}
+
+          {/* ── APPEARANCE / THEMES ── */}
+          {tab === 'appearance' && (
+            <div>
+              <Section title="Cyberpunk & Glassmorphism Themes" desc="Switch between Midnight Neon, Deep Space Purple, and Solarized Dark">
+                <div style={{ padding: 20 }}>
+                  <ThemeSwitcher />
+                </div>
+              </Section>
             </div>
           )}
 
@@ -298,7 +314,7 @@ export default function Settings() {
                     <div style={{ background: '#000d1a', borderRadius: 10, padding: '14px 16px', fontFamily: 'JetBrains Mono, monospace', fontSize: '0.75rem', color: '#a5f3fc', lineHeight: 1.8 }}>
                       <div><span style={{ color: '#34d399' }}>curl</span> -X POST http://localhost:5000/api/pipeline/trigger \</div>
                       <div>&nbsp;&nbsp;-H <span style={{ color: '#fcd34d' }}>"Authorization: Bearer {showKey ? apiKey : '••••••••'}"</span> \</div>
-                      <div>&nbsp;&nbsp;-d <span style={{ color: '#c4b5fd' }}>'&#123;"repo_url": "https://github.com/garvit1020/AgentOps"&#125;'</span></div>
+                      <div>&nbsp;&nbsp;-d <span style={{ color: '#c4b5fd' }}>'&#123;"repo_url": "https://github.com/your-org/your-repo"&#125;'</span></div>
                     </div>
                   </div>
                 </div>

@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from 'uuid';
 import * as db from '../db/database.js';
 import * as agentService from '../services/agentService.js';
 import * as githubService from '../services/githubService.js';
+import { requireAuth } from '../middleware/auth.js';
 
 const router = express.Router();
 const GITHUB_WEBHOOK_SECRET = process.env.GITHUB_WEBHOOK_SECRET || 'secret';
@@ -11,8 +12,9 @@ const GITHUB_WEBHOOK_SECRET = process.env.GITHUB_WEBHOOK_SECRET || 'secret';
 router.post('/github', express.raw({ type: 'application/json' }), async (req, res) => {
   const signature = req.headers['x-hub-signature-256'];
   const payload = req.body;
-  
-  if (!githubService.verifyWebhookSignature(payload, signature, GITHUB_WEBHOOK_SECRET)) {
+
+  // Verify signature when a real secret is configured in .env
+  if (process.env.GITHUB_WEBHOOK_SECRET && !githubService.verifyWebhookSignature(payload, signature, GITHUB_WEBHOOK_SECRET)) {
     return res.status(401).json({ error: 'Invalid webhook signature' });
   }
 
@@ -45,7 +47,7 @@ router.post('/github', express.raw({ type: 'application/json' }), async (req, re
   }
 });
 
-router.post('/trigger', express.json(), async (req, res) => {
+router.post('/trigger', requireAuth, express.json(), async (req, res) => {
   const { repo_url, branch } = req.body;
   
   if (!repo_url || !branch) {
@@ -54,10 +56,10 @@ router.post('/trigger', express.json(), async (req, res) => {
 
   try {
     const pipelineId = `pipe_${uuidv4()}`;
-    db.insertPipeline(uuidv4(), pipelineId, repo_url, branch);
+    const pipelineNumber = db.insertPipeline(uuidv4(), pipelineId, repo_url, branch, req.user.id);
     
-    const triggeredId = await agentService.triggerPipeline(repo_url, branch);
-    return res.status(200).json({ message: 'Pipeline triggered manually', pipeline_id: triggeredId || pipelineId });
+    const triggeredId = await agentService.triggerPipeline(repo_url, branch, req.user.id, pipelineId);
+    return res.status(200).json({ message: 'Pipeline triggered manually', pipeline_id: triggeredId || pipelineId, pipeline_number: pipelineNumber });
   } catch (error) {
     console.error('Manual trigger error:', error);
     return res.status(500).json({ error: 'Failed to trigger pipeline' });

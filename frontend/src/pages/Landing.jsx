@@ -225,7 +225,7 @@ export default function Landing() {
         {/* Workflow animation */}
         <div className="glass-blue" style={{ maxWidth: 860, margin: '0 auto', padding: '28px 36px', display: 'inline-block' }}>
           <div style={{ marginBottom: 16, fontSize: '0.78rem', color: 'var(--text-muted)', fontWeight: 600, textAlign: 'left', letterSpacing: '0.08em' }}>
-            LIVE PIPELINE — garvit1020/AgentOps · main
+            LIVE PIPELINE — your-org/your-repo · main
           </div>
           <div style={{ display: 'flex', alignItems: 'flex-start', overflowX: 'auto', paddingBottom: 4 }}>
             {WORKFLOW_STEPS.map((s, i) => (
@@ -316,7 +316,7 @@ export default function Landing() {
               </div>
               <div style={{ padding: '16px 20px', fontFamily: 'JetBrains Mono, monospace', fontSize: '0.78rem', lineHeight: 2 }}>
                 {[
-                  { c: '#10b981', t: '✓ Webhook received: garvit1020/AgentOps@main' },
+                  { c: '#10b981', t: '✓ Webhook received: your-org/your-repo@main' },
                   { c: '#3b82f6', t: '→ [Orchestrator] Starting pipeline #1024...' },
                   { c: '#8b5cf6', t: '→ [CodeAnalysis] Fetching repository files...' },
                   { c: '#8b5cf6', t: '✓ [CodeAnalysis] Score: 91/100 — No critical issues' },

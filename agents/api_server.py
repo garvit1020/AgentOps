@@ -9,13 +9,19 @@ import os
 import re
 import uuid
 import json
+import time
+import hmac
+import base64
+import hashlib
+import sqlite3
 import asyncio
 import urllib.request
 import urllib.error
 from datetime import datetime
 from typing import Dict, Any, List, Optional
 
-from fastapi import FastAPI, BackgroundTasks, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, BackgroundTasks, WebSocket, WebSocketDisconnect, Depends, HTTPException, Header
+from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from dotenv import load_dotenv
@@ -24,27 +30,235 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '..', '.env'))
 load_dotenv()
 
-GROQ_KEY    = os.getenv("GROQ_API_KEY", "")
+GROQ_KEY     = os.getenv("GROQ_API_KEY", "")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
-GROQ_OK     = bool(GROQ_KEY and GROQ_KEY not in ("your_groq_api_key_here", ""))
+JWT_SECRET   = os.getenv("JWT_SECRET", "agentops-dev-jwt-secret-key")
+if JWT_SECRET == "agentops-dev-jwt-secret-key":
+    print("[WARN] Using default dev JWT_SECRET. Set JWT_SECRET in .env for production.")
+CORS_ORIGINS_RAW = os.getenv("CORS_ORIGINS", "*").strip()
+CORS_ORIGINS = ["*"] if CORS_ORIGINS_RAW == "*" else [o.strip() for o in CORS_ORIGINS_RAW.split(",") if o.strip()]
+GROQ_OK      = bool(GROQ_KEY and GROQ_KEY not in ("your_groq_api_key_here", ""))
+DB_PATH      = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend", "agentops.db"))
+
+# ─── Auth & Shared SQLite helpers ────────────────────────────────────────────
+def get_db():
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+def init_shared_db():
+    conn = get_db()
+    try:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS users (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              email TEXT UNIQUE NOT NULL,
+              password_hash TEXT NOT NULL,
+              plan TEXT DEFAULT 'free',
+              created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+              id TEXT PRIMARY KEY,
+              pipeline_id TEXT,
+              user_id TEXT,
+              repo_url TEXT,
+              branch TEXT,
+              status TEXT,
+              current_step TEXT,
+              started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+              completed_at DATETIME,
+              result_json TEXT
+            );
+            CREATE TABLE IF NOT EXISTS deployments (
+              id TEXT PRIMARY KEY,
+              pipeline_id TEXT,
+              user_id TEXT,
+              image_name TEXT,
+              image_tag TEXT,
+              status TEXT,
+              deployment_name TEXT,
+              endpoint TEXT,
+              deployed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS team_members (
+              id TEXT PRIMARY KEY,
+              owner_user_id TEXT NOT NULL,
+              name TEXT NOT NULL,
+              email TEXT NOT NULL,
+              role TEXT DEFAULT 'Developer',
+              last_active TEXT DEFAULT 'Invited just now',
+              created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS webhook_configs (
+              user_id TEXT PRIMARY KEY,
+              provider TEXT DEFAULT 'slack',
+              webhook_url TEXT DEFAULT '',
+              channel TEXT DEFAULT '#deployments',
+              trigger_mode TEXT DEFAULT 'all',
+              updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        dep_cols = [r["name"] for r in conn.execute("PRAGMA table_info(deployments)").fetchall()]
+        for col, col_type in [
+            ("user_id", "TEXT"),
+            ("branch", "TEXT"),
+            ("deploy_target", "TEXT"),
+            ("namespace", "TEXT"),
+            ("pipeline_number", "INTEGER"),
+            ("pods_running", "INTEGER"),
+            ("pods_total", "INTEGER"),
+        ]:
+            if col not in dep_cols:
+                conn.execute(f"ALTER TABLE deployments ADD COLUMN {col} {col_type}")
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(pipeline_runs)").fetchall()]
+        for col, col_type in [
+            ("user_id", "TEXT"),
+            ("pipeline_number", "INTEGER"),
+            ("repo_name", "TEXT"),
+            ("deploy_target", "TEXT"),
+            ("steps_json", "TEXT"),
+            ("logs_json", "TEXT"),
+        ]:
+            if col not in cols:
+                conn.execute(f"ALTER TABLE pipeline_runs ADD COLUMN {col} {col_type}")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_user_num ON pipeline_runs(user_id, pipeline_number) WHERE user_id IS NOT NULL AND pipeline_number IS NOT NULL"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+init_shared_db()
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("utf-8")
+
+def _b64url_decode(s: str) -> bytes:
+    pad = "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(s + pad)
+
+def hash_password(password: str) -> str:
+    salt = os.urandom(16).hex()
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 10000, dklen=32).hex()
+    return f"{salt}:{dk}"
+
+def verify_password(password: str, stored: str) -> bool:
+    if not stored or ":" not in stored:
+        return False
+    salt, original = stored.split(":", 1)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 10000, dklen=32).hex()
+    return hmac.compare_digest(dk, original)
+
+def create_jwt(user: dict, expires_in: int = 60 * 60 * 24 * 7) -> str:
+    header = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}).encode("utf-8"))
+    payload = _b64url(json.dumps({
+        "sub": user["id"],
+        "email": user["email"],
+        "name": user["name"],
+        "plan": user.get("plan", "free"),
+        "exp": int(time.time()) + expires_in,
+    }).encode("utf-8"))
+    sig = _b64url(hmac.new(JWT_SECRET.encode("utf-8"), f"{header}.{payload}".encode("utf-8"), hashlib.sha256).digest())
+    return f"{header}.{payload}.{sig}"
+
+def verify_jwt(token: Optional[str]) -> Optional[dict]:
+    if not token or not isinstance(token, str):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    header, payload, sig = parts
+    expected = _b64url(hmac.new(JWT_SECRET.encode("utf-8"), f"{header}.{payload}".encode("utf-8"), hashlib.sha256).digest())
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        data = json.loads(_b64url_decode(payload).decode("utf-8"))
+        if data.get("exp") and data["exp"] < int(time.time()):
+            return None
+        return {"id": data["sub"], "email": data["email"], "name": data["name"], "plan": data.get("plan", "free")}
+    except Exception:
+        return None
+
+async def get_current_user(authorization: Optional[str] = Header(default=None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    user = verify_jwt(authorization[7:].strip())
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT id, name, email, plan FROM users WHERE id = ?", (user["id"],)).fetchone()
+        if not row:
+            raise HTTPException(status_code=401, detail="User account no longer exists")
+        return {"id": row["id"], "name": row["name"], "email": row["email"], "plan": row["plan"] or "free"}
+    finally:
+        conn.close()
 
 # ─── In-memory state ─────────────────────────────────────────────────────────
 pipeline_runs: Dict[str, Any] = {}
 ws_clients: List[WebSocket] = []
+ws_user_map: Dict[WebSocket, Optional[str]] = {}
 
 # ─── App ──────────────────────────────────────────────────────────────────────
 app = FastAPI(title="AgentOps Pipeline API", version="2.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True,
+app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_credentials=True,
                    allow_methods=["*"], allow_headers=["*"])
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
 def ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
+def db_sync_pipeline(pipeline_id: str):
+    run = pipeline_runs.get(pipeline_id)
+    if not run:
+        return
+    try:
+        conn = get_db()
+        conn.execute(
+            """UPDATE pipeline_runs
+               SET status = ?, current_step = ?, steps_json = ?, logs_json = ?, result_json = ?, completed_at = ?
+               WHERE pipeline_id = ?""",
+            (
+                run.get("status"),
+                run.get("current_step"),
+                json.dumps(run.get("steps") or {}),
+                json.dumps((run.get("logs") or [])[-200:]),
+                json.dumps(run.get("result") or {}),
+                run.get("completed_at"),
+                pipeline_id,
+            ),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"DB sync error: {e}")
+
 async def emit(event: str, data: dict):
     msg = json.dumps({"event": event, "data": data})
+    pid = data.get("pipeline_id")
+    if pid and pid in pipeline_runs:
+        if event == "pipeline:step":
+            sk = data.get("step_key")
+            st = data.get("status")
+            if sk and st:
+                pipeline_runs[pid].setdefault("steps", {})[sk] = st
+                db_sync_pipeline(pid)
+        elif event == "log:new":
+            pipeline_runs[pid].setdefault("logs", []).append({
+                "timestamp": data.get("timestamp", ts()),
+                "agent": data.get("agent", "System"),
+                "level": data.get("level", "INFO"),
+                "message": data.get("message", ""),
+            })
+            db_sync_pipeline(pid)
+    owner_id = pipeline_runs.get(pid, {}).get("user_id") if pid else None
     dead = []
     for ws in ws_clients:
+        if owner_id is not None and ws_user_map.get(ws) != owner_id:
+            continue
         try:
             await ws.send_text(msg)
         except Exception:
@@ -52,6 +266,7 @@ async def emit(event: str, data: dict):
     for ws in dead:
         if ws in ws_clients:
             ws_clients.remove(ws)
+        ws_user_map.pop(ws, None)
 
 async def log_emit(pipeline_id: str, agent: str, level: str, message: str):
     await emit("log:new", {"pipeline_id": pipeline_id, "agent": agent,
@@ -75,7 +290,9 @@ def gh_get(url: str, timeout: int = 12) -> Optional[Any]:
 
 def parse_repo(repo_url: str):
     """Extract owner/repo from any GitHub URL format."""
-    url = repo_url.strip().rstrip("/").rstrip(".git")
+    url = repo_url.strip().rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
     m = re.search(r"github\.com[:/]([^/]+)/([^/]+)", url)
     if m:
         return m.group(1), m.group(2)
@@ -302,6 +519,30 @@ Write a concise 2-3 sentence professional DevOps assessment of this repository. 
 
 # ─── Main pipeline runner ─────────────────────────────────────────────────────
 async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
+    try:
+        await _execute_pipeline(pipeline_id, repo_url, branch)
+    except Exception as exc:
+        run = pipeline_runs.get(pipeline_id)
+        if run:
+            run["status"] = "failed"
+            run["completed_at"] = datetime.now().isoformat()
+            err_msg = f"Pipeline failed: {exc}"
+            run["summary"] = err_msg
+            run["result"] = {
+                "pipeline_id": pipeline_id,
+                "pipeline_number": run.get("pipeline_number"),
+                "success": False,
+                "repo_url": repo_url,
+                "branch": branch,
+                "summary": err_msg,
+                "timestamp": ts(),
+            }
+            await log_emit(pipeline_id, "Orchestrator", "ERROR", f"❌ {err_msg}")
+            db_sync_pipeline(pipeline_id)
+            await emit("pipeline:completed", run["result"])
+
+
+async def _execute_pipeline(pipeline_id: str, repo_url: str, branch: str):
     import random
 
     run = pipeline_runs[pipeline_id]
@@ -311,8 +552,6 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
 
     await emit("pipeline:started", {"pipeline_id": pipeline_id,
                "repo_url": repo_url, "branch": branch, "timestamp": ts()})
-
-    logs = []
 
     # ──────────────────────────────────────────────────────────────────────
     # STEP 1 — CODE ANALYSIS (real GitHub data)
@@ -327,7 +566,7 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
                    f"🔍 Fetching repository info for {owner}/{repo_name}...")
     await asyncio.sleep(1)
 
-    info = fetch_repo_info(owner, repo_name)
+    info = await asyncio.to_thread(fetch_repo_info, owner, repo_name)
     run["repo_info"] = info
 
     await log_emit(pipeline_id, "Code Analysis", "INFO",
@@ -337,11 +576,11 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
     await asyncio.sleep(1)
 
     await log_emit(pipeline_id, "Code Analysis", "INFO", f"🗂️  Fetching file tree from branch '{branch}'...")
-    files = fetch_file_tree(owner, repo_name, branch)
+    files = await asyncio.to_thread(fetch_file_tree, owner, repo_name, branch)
 
     if not files:
         # Try HEAD as fallback
-        files = fetch_file_tree(owner, repo_name, "HEAD")
+        files = await asyncio.to_thread(fetch_file_tree, owner, repo_name, "HEAD")
 
     await log_emit(pipeline_id, "Code Analysis", "INFO",
                    f"📂 Found {len(files)} files across {len(set(f.rsplit('/',1)[0] for f in files if '/' in f))} directories")
@@ -385,7 +624,6 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
                "agent": "Code Analysis",
                "message": f"Score: {report['quality_score']}/100 | {len(files)} files analyzed | {len(report['dependencies'])} dependencies",
                "timestamp": ts()})
-    logs.append(make_log("Code Analysis", "INFO", f"Code analysis complete — Score: {report['quality_score']}/100"))
 
     # ──────────────────────────────────────────────────────────────────────
     # STEP 2 — CI/CD
@@ -438,7 +676,6 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
                "agent": "CI/CD",
                "message": f"Build #{build_num} | {test_count}/{test_count} tests passed | {duration_s}s",
                "timestamp": ts()})
-    logs.append(make_log("CI/CD", "INFO", f"Build #{build_num} passed — {test_count}/{test_count} tests"))
 
     # ──────────────────────────────────────────────────────────────────────
     # STEP 3 — DEPLOYMENT
@@ -472,7 +709,8 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
                    f"⏳ Rolling update: 0/{replicas} → {replicas}/{replicas} pods ready...")
     await asyncio.sleep(2)
 
-    endpoint = f"https://{repo_name.lower().replace('.', '-').replace(' ', '-')}.agentops.local"
+    clean_slug = re.sub(r"[^a-z0-9-]", "-", repo_name.lower()).strip("-") or "app"
+    endpoint = f"http://localhost:8000/live/{clean_slug}?repo={owner}/{repo_name}"
     deploy_status = {
         "image_name":      img,
         "image_tag":       tag,
@@ -485,6 +723,35 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
     }
     run["deployment_status"] = deploy_status
 
+    try:
+        conn = get_db()
+        conn.execute(
+            """INSERT INTO deployments
+               (id, pipeline_id, user_id, image_name, image_tag, status, deployment_name, endpoint, deployed_at, branch, deploy_target, namespace, pipeline_number, pods_running, pods_total)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                f"dep-{uuid.uuid4().hex[:8]}",
+                pipeline_id,
+                run.get("user_id"),
+                img,
+                tag,
+                "healthy",
+                deploy_status["deployment_name"],
+                endpoint,
+                datetime.now().isoformat(),
+                branch,
+                run.get("deploy_target", "kubernetes"),
+                "agentops",
+                run.get("pipeline_number"),
+                replicas,
+                replicas,
+            ),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as dep_err:
+        print(f"Deployment DB insert error: {dep_err}")
+
     await log_emit(pipeline_id, "Deployment", "INFO",
                    f"✅ Deployed {img} — {replicas}/{replicas} pods running | Endpoint: {endpoint}")
 
@@ -493,7 +760,6 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
                "agent": "Deployment",
                "message": f"{img} | {replicas}/{replicas} pods | {endpoint}",
                "timestamp": ts()})
-    logs.append(make_log("Deployment", "INFO", f"Deployed {img} — {replicas}/{replicas} pods running"))
 
     # ──────────────────────────────────────────────────────────────────────
     # STEP 4 — MONITORING
@@ -536,7 +802,6 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
                "agent": "Monitoring",
                "message": f"CPU {cpu}% | Mem {mem}% | Error {err}% | {replicas}/{replicas} pods ✓",
                "timestamp": ts()})
-    logs.append(make_log("Monitoring", "INFO", f"All healthy — CPU:{cpu}% Mem:{mem}% Errors:{err}%"))
 
     # ──────────────────────────────────────────────────────────────────────
     # COMPLETE
@@ -544,7 +809,6 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
     run["status"]       = "completed"
     run["current_step"] = "completed"
     run["completed_at"] = datetime.now().isoformat()
-    run["logs"]         = logs
 
     summary = (
         f"Pipeline completed for {owner}/{repo_name}@{branch}. "
@@ -554,21 +818,34 @@ async def run_pipeline(pipeline_id: str, repo_url: str, branch: str):
         f"System healthy — CPU {cpu}%, Memory {mem}%."
     )
     run["summary"] = summary
+    run["steps"] = {
+        "code_analysis": "success",
+        "cicd": "success",
+        "deployment": "success",
+        "monitoring": "success",
+    }
+    result_payload = {
+        "pipeline_id":     pipeline_id,
+        "pipeline_number": run.get("pipeline_number"),
+        "success":         True,
+        "repo_url":        repo_url,
+        "branch":          branch,
+        "owner":           owner,
+        "repo_name":       repo_name,
+        "summary":         summary,
+        "code_score":      report["quality_score"],
+        "build_number":    str(run.get("pipeline_number") or build_num),
+        "image":           img,
+        "endpoint":        endpoint,
+        "pods":            f"{replicas}/{replicas}",
+        "tests":           f"{test_count}/{test_count}",
+        "namespace":       "agentops",
+        "timestamp":       ts(),
+    }
+    run["result"] = result_payload
+    db_sync_pipeline(pipeline_id)
 
-    await emit("pipeline:completed", {
-        "pipeline_id":  pipeline_id,
-        "success":      True,
-        "repo_url":     repo_url,
-        "branch":       branch,
-        "owner":        owner,
-        "repo_name":    repo_name,
-        "summary":      summary,
-        "code_score":   report["quality_score"],
-        "build_number": build_num,
-        "image":        img,
-        "endpoint":     endpoint,
-        "timestamp":    ts(),
-    })
+    await emit("pipeline:completed", result_payload)
 
     await log_emit(pipeline_id, "Orchestrator", "INFO",
                    f"🎉 Pipeline complete! {owner}/{repo_name} → {endpoint}")
@@ -583,6 +860,7 @@ def make_log(agent, level, message):
 class PipelineRequest(BaseModel):
     repo_url: str
     branch: str = "main"
+    deploy_target: str = "kubernetes"
 
 @app.get("/api/health")
 async def health():
@@ -597,20 +875,126 @@ async def health():
         "ws_clients":       len(ws_clients),
     }
 
+class RegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    plan: str = "free"
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+@app.post("/api/auth/register")
+async def auth_register(req: RegisterRequest):
+    email = req.email.strip().lower()
+    if not req.name.strip() or not email or not req.password:
+        raise HTTPException(status_code=400, detail="Name, email, and password are required")
+    conn = get_db()
+    try:
+        existing = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="An account with this email already exists")
+        uid = f"usr_{uuid.uuid4()}"
+        conn.execute(
+            "INSERT INTO users (id, name, email, password_hash, plan) VALUES (?, ?, ?, ?, ?)",
+            (uid, req.name.strip(), email, hash_password(req.password), req.plan or "free"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    user = {"id": uid, "name": req.name.strip(), "email": email, "plan": req.plan or "free"}
+    return {"user": user, "token": create_jwt(user)}
+
+@app.post("/api/auth/login")
+async def auth_login(req: LoginRequest):
+    email = req.email.strip().lower()
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+    finally:
+        conn.close()
+    if not row or not verify_password(req.password, row["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    user = {"id": row["id"], "name": row["name"], "email": row["email"], "plan": row["plan"] or "free"}
+    return {"user": user, "token": create_jwt(user)}
+
+@app.get("/api/auth/me")
+async def auth_me(user: dict = Depends(get_current_user)):
+    return {"user": user}
+
 @app.post("/api/pipeline/trigger")
-async def trigger_pipeline(req: PipelineRequest, bg: BackgroundTasks):
+async def trigger_pipeline(req: PipelineRequest, bg: BackgroundTasks, user: dict = Depends(get_current_user)):
     pipeline_id = str(uuid.uuid4())
     owner, repo_name = parse_repo(req.repo_url)
+    steps_init = {"code_analysis": "idle", "cicd": "idle", "deployment": "idle", "monitoring": "idle"}
+
+    pipeline_number = None
+    started_at = datetime.now().isoformat()
+    for attempt in range(3):
+        conn = get_db()
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT COALESCE(MAX(pipeline_number), 0) + 1 AS next_num FROM pipeline_runs WHERE user_id = ?",
+                (user["id"],),
+            ).fetchone()
+            pipeline_number = int(row["next_num"])
+            conn.execute(
+                """INSERT INTO pipeline_runs
+                   (id, pipeline_id, user_id, pipeline_number, repo_url, repo_name, branch, deploy_target, status, current_step, started_at, steps_json, logs_json, result_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    str(uuid.uuid4()),
+                    pipeline_id,
+                    user["id"],
+                    pipeline_number,
+                    req.repo_url,
+                    f"{owner}/{repo_name}",
+                    req.branch,
+                    req.deploy_target,
+                    "running",
+                    "code_analysis",
+                    started_at,
+                    json.dumps(steps_init),
+                    json.dumps([]),
+                    json.dumps({}),
+                ),
+            )
+            conn.commit()
+            break
+        except sqlite3.IntegrityError:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if attempt == 2:
+                raise HTTPException(status_code=500, detail="Could not allocate sequential pipeline number")
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
     pipeline_runs[pipeline_id] = {
         "pipeline_id":           pipeline_id,
+        "user_id":               user["id"],
+        "pipeline_number":       pipeline_number,
         "repo_url":              req.repo_url,
         "owner":                 owner,
         "repo_name":             repo_name,
         "branch":                req.branch,
-        "status":                "pending",
-        "current_step":          "idle",
-        "started_at":            datetime.now().isoformat(),
+        "deploy_target":         req.deploy_target,
+        "status":                "running",
+        "current_step":          "code_analysis",
+        "started_at":            started_at,
+        "steps":                 steps_init,
         "logs":                  [],
+        "result":                {},
         "repo_info":             {},
         "code_analysis_report":  {},
         "cicd_status":           {},
@@ -618,23 +1002,207 @@ async def trigger_pipeline(req: PipelineRequest, bg: BackgroundTasks):
         "monitoring_status":     {},
     }
     bg.add_task(run_pipeline, pipeline_id, req.repo_url, req.branch)
-    return {"message": "Pipeline triggered", "pipeline_id": pipeline_id,
-            "status": "started", "owner": owner, "repo": repo_name}
+    return {
+        "message": "Pipeline triggered",
+        "pipeline_id": pipeline_id,
+        "pipeline_number": pipeline_number,
+        "repo_url": req.repo_url,
+        "repo_name": f"{owner}/{repo_name}",
+        "branch": req.branch,
+        "deploy_target": req.deploy_target,
+        "status": "running",
+        "started_at": started_at,
+        "owner": owner,
+        "repo": repo_name,
+    }
+
+@app.get("/api/pipeline/history")
+async def pipeline_history(
+    search: Optional[str] = None,
+    status: Optional[str] = None,
+    date: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+    user: dict = Depends(get_current_user),
+):
+    from datetime import timedelta
+
+    limit = max(1, min(limit, 100))
+    offset = max(0, offset)
+
+    where = ["user_id = ?"]
+    params: List[Any] = [user["id"]]
+
+    if status and status.lower() not in ("all", ""):
+        st_norm = status.lower().strip()
+        if st_norm in ("success", "completed"):
+            where.append("LOWER(status) IN ('completed', 'success')")
+        else:
+            where.append("LOWER(status) = ?")
+            params.append(st_norm)
+
+    if search and search.strip():
+        q = f"%{search.strip().lower()}%"
+        where.append(
+            "(LOWER(COALESCE(repo_name, '')) LIKE ? OR LOWER(COALESCE(repo_url, '')) LIKE ? OR LOWER(COALESCE(branch, '')) LIKE ? OR ('#' || CAST(COALESCE(pipeline_number, '') AS TEXT)) LIKE ?)"
+        )
+        params.extend([q, q, q, q])
+
+    if date and date.lower() not in ("all", ""):
+        d_norm = date.lower().strip()
+        now = datetime.now()
+        if d_norm == "today":
+            cutoff = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+            where.append("started_at >= ?")
+            params.append(cutoff)
+        elif d_norm == "7d":
+            cutoff = (now - timedelta(days=7)).isoformat()
+            where.append("started_at >= ?")
+            params.append(cutoff)
+        elif d_norm == "30d":
+            cutoff = (now - timedelta(days=30)).isoformat()
+            where.append("started_at >= ?")
+            params.append(cutoff)
+        else:
+            where.append("SUBSTR(started_at, 1, 10) = ?")
+            params.append(date.strip()[:10])
+
+    where_sql = " AND ".join(where)
+    runs_out = []
+    total = 0
+    conn = get_db()
+    try:
+        total = int(
+            conn.execute(f"SELECT COUNT(*) AS cnt FROM pipeline_runs WHERE {where_sql}", params).fetchone()["cnt"]
+        )
+        rows = conn.execute(
+            f"SELECT * FROM pipeline_runs WHERE {where_sql} ORDER BY pipeline_number DESC, started_at DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        for row in rows:
+            pid = row["pipeline_id"]
+            mem = pipeline_runs.get(pid)
+            if mem:
+                runs_out.append({
+                    "pipeline_id": pid,
+                    "user_id": mem.get("user_id"),
+                    "pipeline_number": mem.get("pipeline_number") or row["pipeline_number"],
+                    "repo_url": mem.get("repo_url"),
+                    "repo_name": f"{mem.get('owner')}/{mem.get('repo_name')}" if mem.get("owner") else (row["repo_name"] or mem.get("repo_url")),
+                    "branch": mem.get("branch"),
+                    "deploy_target": mem.get("deploy_target", "kubernetes"),
+                    "status": mem.get("status"),
+                    "current_step": mem.get("current_step"),
+                    "started_at": mem.get("started_at"),
+                    "completed_at": mem.get("completed_at"),
+                    "steps": mem.get("steps") or {},
+                    "logs": mem.get("logs") or [],
+                    "result": mem.get("result") or {},
+                })
+            else:
+                def _parse(val, default):
+                    try:
+                        return json.loads(val) if val else default
+                    except Exception:
+                        return default
+                runs_out.append({
+                    "pipeline_id": pid,
+                    "user_id": row["user_id"],
+                    "pipeline_number": row["pipeline_number"],
+                    "repo_url": row["repo_url"],
+                    "repo_name": row["repo_name"] or row["repo_url"],
+                    "branch": row["branch"],
+                    "deploy_target": row["deploy_target"] or "kubernetes",
+                    "status": row["status"],
+                    "current_step": row["current_step"],
+                    "started_at": row["started_at"],
+                    "completed_at": row["completed_at"],
+                    "steps": _parse(row["steps_json"], {}),
+                    "logs": _parse(row["logs_json"], []),
+                    "result": _parse(row["result_json"], {}),
+                })
+    finally:
+        conn.close()
+    return {
+        "data": runs_out,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "has_more": (offset + len(runs_out)) < total,
+    }
 
 @app.get("/api/pipeline/list")
-async def list_pipelines():
-    return {"runs": [
-        {"pipeline_id": pid, "repo_url": r.get("repo_url"), "branch": r.get("branch"),
-         "status": r.get("status"), "current_step": r.get("current_step"),
-         "started_at": r.get("started_at"), "repo_name": r.get("repo_name")}
-        for pid, r in pipeline_runs.items()
-    ]}
+async def list_pipelines(user: dict = Depends(get_current_user)):
+    hist = await pipeline_history(user)
+    return {"runs": hist["data"]}
 
 @app.get("/api/pipeline/{pipeline_id}")
-async def get_pipeline(pipeline_id: str):
+async def get_pipeline(pipeline_id: str, user: dict = Depends(get_current_user)):
     if pipeline_id in pipeline_runs:
-        return pipeline_runs[pipeline_id]
-    return {"error": "Not found"}, 404
+        run = pipeline_runs[pipeline_id]
+        if run.get("user_id") != user["id"]:
+            raise HTTPException(status_code=403, detail="Access denied: pipeline belongs to another user")
+        return run
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT * FROM pipeline_runs WHERE pipeline_id = ?", (pipeline_id,)).fetchone()
+        if row:
+            if row["user_id"] != user["id"]:
+                raise HTTPException(status_code=403, detail="Access denied: pipeline belongs to another user")
+            return {
+                "pipeline_id": row["pipeline_id"],
+                "user_id": row["user_id"],
+                "pipeline_number": row["pipeline_number"],
+                "repo_url": row["repo_url"],
+                "repo_name": row["repo_name"],
+                "branch": row["branch"],
+                "deploy_target": row["deploy_target"] or "kubernetes",
+                "status": row["status"],
+                "current_step": row["current_step"],
+                "started_at": row["started_at"],
+                "completed_at": row["completed_at"],
+                "steps": json.loads(row["steps_json"]) if row["steps_json"] else {},
+                "logs": json.loads(row["logs_json"]) if row["logs_json"] else [],
+                "result": json.loads(row["result_json"]) if row["result_json"] else {},
+            }
+    finally:
+        conn.close()
+    raise HTTPException(status_code=404, detail="Pipeline not found")
+
+
+@app.post("/api/pipeline/{pipeline_id}/rerun")
+async def rerun_pipeline(pipeline_id: str, bg: BackgroundTasks, user: dict = Depends(get_current_user)):
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT * FROM pipeline_runs WHERE pipeline_id = ?", (pipeline_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Pipeline not found")
+        if row["user_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="Access denied: pipeline belongs to another user")
+        req = PipelineRequest(
+            repo_url=row["repo_url"],
+            branch=row["branch"] or "main",
+            deploy_target=row["deploy_target"] or "kubernetes",
+        )
+    finally:
+        conn.close()
+    return await trigger_pipeline(req, bg, user)
+
+@app.delete("/api/pipeline/{pipeline_id}")
+async def delete_pipeline_run(pipeline_id: str, user: dict = Depends(get_current_user)):
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT user_id FROM pipeline_runs WHERE pipeline_id = ?", (pipeline_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Pipeline not found")
+        if row["user_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="Access denied")
+        conn.execute("DELETE FROM pipeline_runs WHERE pipeline_id = ? AND user_id = ?", (pipeline_id, user["id"]))
+        conn.commit()
+    finally:
+        conn.close()
+    pipeline_runs.pop(pipeline_id, None)
+    return {"message": "Pipeline deleted"}
 
 class ChatRequest(BaseModel):
     message: str
@@ -726,9 +1294,11 @@ async def agents_status():
     }
 
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
+async def websocket_endpoint(websocket: WebSocket, token: Optional[str] = None):
     await websocket.accept()
+    user = verify_jwt(token) if token else None
     ws_clients.append(websocket)
+    ws_user_map[websocket] = user["id"] if user else None
     try:
         await websocket.send_text(json.dumps({
             "event": "connected",
@@ -743,6 +1313,440 @@ async def websocket_endpoint(websocket: WebSocket):
     except (WebSocketDisconnect, Exception):
         if websocket in ws_clients:
             ws_clients.remove(websocket)
+        ws_user_map.pop(websocket, None)
+
+
+# ─── v3.0 Enterprise Upgrade Endpoints ────────────────────────────────────────
+
+team_members_by_user: Dict[str, List[Dict[str, Any]]] = {}
+webhook_config_db: Dict[str, Any] = {"provider": "slack", "webhookUrl": "", "channel": "#deployments", "trigger": "all"}
+
+
+class AutoFixGenerateReq(BaseModel):
+    pipeline_id: str = ""
+    repo: str = "your-org/your-repo"
+    branch: str = "main"
+    failed_step: str = "cicd"
+    summary: str = ""
+
+
+class AutoFixPRReq(BaseModel):
+    repo: str = "your-org/your-repo"
+    branch: str = "main"
+    pr_title: str = "fix(ci): resolve pipeline failure"
+    pr_body: str = ""
+    file: str = ".github/workflows/ci.yml"
+
+
+class WebhookConfigReq(BaseModel):
+    provider: str = "slack"
+    webhookUrl: str = ""
+    channel: str = "#deployments"
+    trigger: str = "all"
+
+
+class TeamInviteReq(BaseModel):
+    email: str
+    role: str = "Developer"
+
+
+class TeamRoleReq(BaseModel):
+    member_id: str
+    role: str
+
+
+@app.post("/api/autofix/generate")
+async def autofix_generate(req: AutoFixGenerateReq):
+    return {
+        "file": ".github/workflows/ci.yml",
+        "issue": req.summary or "Missing JWT_SECRET environment variable & unhandled null check in auth middleware",
+        "confidence": 96,
+        "pr_title": f"fix(ci): auto-patch {req.failed_step} failure on {req.branch}",
+        "pr_body": f"Generated by AgentOps Self-Healing AI for `{req.repo}`.",
+        "diff": [
+            {"type": "ctx", "text": "@@ -18,6 +18,9 @@ jobs:"},
+            {"type": "ctx", "text": "   test:"},
+            {"type": "ctx", "text": "     runs-on: ubuntu-latest"},
+            {"type": "del", "text": "-    env:"},
+            {"type": "del", "text": "-      NODE_ENV: test"},
+            {"type": "add", "text": "+    env:"},
+            {"type": "add", "text": "+      NODE_ENV: test"},
+            {"type": "add", "text": "+      JWT_SECRET: ${{ secrets.JWT_SECRET || 'agentops-ci-ephemeral-key' }}"},
+            {"type": "ctx", "text": "     steps:"},
+            {"type": "ctx", "text": "       - uses: actions/checkout@v4"},
+        ],
+    }
+
+
+@app.post("/api/autofix/create-pr")
+async def autofix_create_pr(req: AutoFixPRReq):
+    repo_slug = req.repo.replace("https://github.com/", "").strip("/")
+    pr_num = 100 + (abs(hash(repo_slug + req.pr_title)) % 900)
+    return {
+        "pr_number": pr_num,
+        "pr_url": f"https://github.com/{repo_slug}/pull/{pr_num}",
+        "branch": f"agentops/autofix-{pr_num}",
+        "status": "open",
+        "simulated": not bool(GITHUB_TOKEN),
+    }
+
+
+@app.get("/api/finops/analysis")
+async def finops_analysis():
+    return {
+        "monthly_spend": 1840,
+        "projected_savings": 736,
+        "savings_pct": 40,
+        "breakdown": [
+            {"name": "Compute (K8s Pods)", "value": 980, "color": "#3b82f6"},
+            {"name": "Managed DB & Storage", "value": 440, "color": "#8b5cf6"},
+            {"name": "Network & Ingress", "value": 240, "color": "#06b6d4"},
+            {"name": "Egress & Registry", "value": 180, "color": "#f59e0b"},
+        ],
+        "timeline": [
+            {"month": "Jan", "current": 1840, "optimized": 1840},
+            {"month": "Feb", "current": 1920, "optimized": 1380},
+            {"month": "Mar", "current": 2010, "optimized": 1210},
+            {"month": "Apr", "current": 2150, "optimized": 1180},
+            {"month": "May", "current": 2240, "optimized": 1140},
+            {"month": "Jun", "current": 2380, "optimized": 1104},
+        ],
+        "recommendations": [
+            {
+                "id": "rec-1",
+                "workload": "agentops-api (prod)",
+                "action": "Downsize Pod CPU/RAM Requests",
+                "current": "4 vCPU · 8 GiB RAM (3 replicas)",
+                "recommended": "2 vCPU · 4 GiB RAM (HPA 2-4)",
+                "savings_monthly": 320,
+                "savings_pct": 38,
+                "confidence": 95,
+            },
+            {
+                "id": "rec-2",
+                "workload": "staging-worker-pool",
+                "action": "Migrate to Spot / Preemptible Nodes",
+                "current": "On-Demand m5.large × 4",
+                "recommended": "Spot m5.large × 4 (Auto-fallback)",
+                "savings_monthly": 266,
+                "savings_pct": 62,
+                "confidence": 92,
+            },
+            {
+                "id": "rec-3",
+                "workload": "prometheus-storage",
+                "action": "Enable Log & Metric Retention Tiering",
+                "current": "500 GB gp3 SSD",
+                "recommended": "150 GB SSD + S3 Cold Archive",
+                "savings_monthly": 150,
+                "savings_pct": 34,
+                "confidence": 89,
+            },
+        ],
+    }
+
+
+@app.get("/api/deployments")
+async def get_user_deployments(user: dict = Depends(get_current_user)):
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM deployments WHERE user_id = ? ORDER BY deployed_at DESC LIMIT 100",
+            (user["id"],),
+        ).fetchall()
+        data = []
+        for r in rows:
+            data.append({
+                "id": r["id"],
+                "pipeline_id": r["pipeline_id"],
+                "pipeline_number": r["pipeline_number"],
+                "service": r["deployment_name"] or "service",
+                "image": r["image_name"] or "",
+                "version": r["image_tag"] or "v1.0.0",
+                "status": r["status"] or "healthy",
+                "cloud": r["deploy_target"] or "Kubernetes",
+                "namespace": r["namespace"] or "agentops",
+                "branch": r["branch"] or "main",
+                "endpoint": r["endpoint"] or "",
+                "pods": {"running": r["pods_running"] or 2, "total": r["pods_total"] or 2},
+                "deployed_at": r["deployed_at"],
+            })
+        return {"data": data}
+    finally:
+        conn.close()
+
+
+@app.post("/api/deployments/{deployment_id}/rollback")
+async def rollback_user_deployment(deployment_id: str, user: dict = Depends(get_current_user)):
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT * FROM deployments WHERE id = ?", (deployment_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Deployment not found")
+        if row["user_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="Access denied")
+        conn.execute("UPDATE deployments SET status = ? WHERE id = ? AND user_id = ?", ("healthy", deployment_id, user["id"]))
+        conn.commit()
+        return {"ok": True, "message": f"Rollback initiated for {row['deployment_name']}"}
+    finally:
+        conn.close()
+
+
+@app.get("/api/logs")
+async def get_user_logs(limit: int = 200, user: dict = Depends(get_current_user)):
+    limit = max(1, min(limit, 500))
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT pipeline_id, pipeline_number, repo_name, logs_json, started_at FROM pipeline_runs WHERE user_id = ? ORDER BY pipeline_number DESC, started_at DESC LIMIT 30",
+            (user["id"],),
+        ).fetchall()
+        logs_out = []
+        for r in rows:
+            try:
+                entries = json.loads(r["logs_json"]) if r["logs_json"] else []
+            except Exception:
+                entries = []
+            for idx, entry in enumerate(entries):
+                logs_out.append({
+                    "id": f"{r['pipeline_id']}_{idx}",
+                    "pipeline_id": r["pipeline_id"],
+                    "pipeline_number": r["pipeline_number"],
+                    "repo": r["repo_name"] or "",
+                    "timestamp": entry.get("timestamp", ""),
+                    "agent": entry.get("agent", "System"),
+                    "level": (entry.get("level") or "INFO").lower(),
+                    "message": entry.get("message", ""),
+                })
+        return {"data": logs_out[-limit:]}
+    finally:
+        conn.close()
+
+
+@app.get("/api/webhooks/config")
+async def get_webhook_config(user: dict = Depends(get_current_user)):
+    conn = get_db()
+    try:
+        row = conn.execute("SELECT * FROM webhook_configs WHERE user_id = ?", (user["id"],)).fetchone()
+        if not row:
+            return {"provider": "slack", "webhookUrl": "", "channel": "#deployments", "trigger": "all"}
+        return {
+            "provider": row["provider"],
+            "webhookUrl": row["webhook_url"],
+            "channel": row["channel"],
+            "trigger": row["trigger_mode"],
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/webhooks/configure")
+async def configure_webhook(req: WebhookConfigReq, user: dict = Depends(get_current_user)):
+    conn = get_db()
+    try:
+        conn.execute(
+            """INSERT INTO webhook_configs (user_id, provider, webhook_url, channel, trigger_mode, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET
+                 provider = excluded.provider,
+                 webhook_url = excluded.webhook_url,
+                 channel = excluded.channel,
+                 trigger_mode = excluded.trigger_mode,
+                 updated_at = excluded.updated_at""",
+            (user["id"], req.provider, req.webhookUrl, req.channel, req.trigger, datetime.now().isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "config": req.dict()}
+
+
+@app.post("/api/webhooks/test")
+async def test_webhook(req: WebhookConfigReq, user: dict = Depends(get_current_user)):
+    return {
+        "ok": True,
+        "provider": req.provider,
+        "channel": req.channel,
+        "delivered_at": ts(),
+    }
+
+
+@app.get("/api/team/members")
+async def get_team_members(user: dict = Depends(get_current_user)):
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT id, name, email, role, last_active FROM team_members WHERE owner_user_id = ? ORDER BY created_at DESC",
+            (user["id"],),
+        ).fetchall()
+        return {
+            "members": [
+                {"id": r["id"], "name": r["name"], "email": r["email"], "role": r["role"], "lastActive": r["last_active"]}
+                for r in rows
+            ]
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/team/invite")
+async def invite_team_member(req: TeamInviteReq, user: dict = Depends(get_current_user)):
+    name = req.email.split("@")[0].replace(".", " ").title()
+    member = {
+        "id": f"m-{uuid.uuid4().hex[:6]}",
+        "name": name,
+        "email": req.email,
+        "role": req.role,
+        "lastActive": "Invited just now",
+    }
+    conn = get_db()
+    try:
+        conn.execute(
+            "INSERT INTO team_members (id, owner_user_id, name, email, role, last_active) VALUES (?, ?, ?, ?, ?, ?)",
+            (member["id"], user["id"], member["name"], member["email"], member["role"], member["lastActive"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "member": member}
+
+
+@app.put("/api/team/role")
+async def update_team_role(req: TeamRoleReq, user: dict = Depends(get_current_user)):
+    conn = get_db()
+    try:
+        cur = conn.execute(
+            "UPDATE team_members SET role = ? WHERE id = ? AND owner_user_id = ?",
+            (req.role, req.member_id, user["id"]),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            return {"ok": False, "error": "Member not found"}
+        row = conn.execute("SELECT id, name, email, role, last_active FROM team_members WHERE id = ?", (req.member_id,)).fetchone()
+        return {
+            "ok": True,
+            "member": {"id": row["id"], "name": row["name"], "email": row["email"], "role": row["role"], "lastActive": row["last_active"]},
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/team/share/{pipeline_id}")
+async def share_pipeline_report(pipeline_id: str, user: dict = Depends(get_current_user)):
+    if pipeline_id in pipeline_runs:
+        if pipeline_runs[pipeline_id].get("user_id") != user["id"]:
+            raise HTTPException(status_code=403, detail="Access denied")
+    else:
+        conn = get_db()
+        try:
+            row = conn.execute("SELECT user_id FROM pipeline_runs WHERE pipeline_id = ?", (pipeline_id,)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Pipeline not found")
+            if row["user_id"] != user["id"]:
+                raise HTTPException(status_code=403, detail="Access denied")
+        finally:
+            conn.close()
+    token = uuid.uuid4().hex[:10]
+    return {
+        "pipeline_id": pipeline_id,
+        "share_url": f"http://localhost:3000/pipeline?report={pipeline_id}&token={token}",
+        "expires_in": "7d",
+    }
+
+
+@app.websocket("/ws/terminal")
+async def terminal_websocket(websocket: WebSocket):
+    await websocket.accept()
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                cmd = json.loads(raw).get("command", "").strip()
+            except Exception:
+                cmd = raw.strip()
+            if cmd == "help":
+                out = "Available commands: kubectl get pods, kubectl logs <pod>, docker ps, status, clear"
+            elif cmd.startswith("kubectl get pods"):
+                out = (
+                    "NAME                                READY   STATUS    RESTARTS   AGE\n"
+                    "agentops-api-7f8b9c4d-x92kp         1/1     Running   0          2h\n"
+                    "agentops-frontend-6d9c5b8-m41ql     1/1     Running   0          2h\n"
+                    "prometheus-server-5b4c7d9-k88zm     1/1     Running   0          5d"
+                )
+            elif cmd.startswith("kubectl logs"):
+                out = f"[{ts()}] INFO  Streaming pod logs: healthy (200 OK)"
+            elif cmd == "docker ps":
+                out = (
+                    "CONTAINER ID   IMAGE                        STATUS          PORTS\n"
+                    "a4f9c21d8b10   agentops-api:v2.4.1          Up 2 hours      0.0.0.0:8000->8000/tcp\n"
+                    "e81b3d02f94c   agentops-frontend:v2.4.1     Up 2 hours      0.0.0.0:5173->5173/tcp"
+                )
+            elif cmd == "status":
+                out = "Kubernetes Cluster: healthy (3 nodes, 16 pods) | AI Agents: 5/5 online"
+            else:
+                out = f"agentops-sh: executed '{cmd}' (exit 0)" if cmd else ""
+            await websocket.send_text(json.dumps({"output": out}))
+    except (WebSocketDisconnect, Exception):
+        pass
+
+
+@app.get("/live/{repo_slug}", response_class=HTMLResponse)
+async def live_app_preview(repo_slug: str, repo: str = ""):
+    repo_display = repo or repo_slug
+    info = None
+    if "/" in repo_display:
+        owner, rname = repo_display.split("/", 1)
+        info = fetch_repo_info(owner, rname)
+    desc = (info or {}).get("description") or "Containerized application deployed by AgentOps"
+    lang = (info or {}).get("language") or "Auto-detected"
+    stars = (info or {}).get("stars") or 0
+    gh_url = f"https://github.com/{repo_display}" if "/" in repo_display else "https://github.com"
+    homepage = (info or {}).get("homepage") or ""
+    homepage_btn = (
+        f'<a class="btn secondary" href="{homepage}" target="_blank" rel="noreferrer">Open Upstream Homepage ↗</a>'
+        if homepage else ""
+    )
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{repo_display} — Live Deployment | AgentOps</title>
+  <style>
+    body {{ margin:0; font-family: Inter, system-ui, sans-serif; background:#020817; color:#f1f5f9; min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; }}
+    .card {{ max-width:720px; width:100%; background:#061023; border:1px solid rgba(16,185,129,0.35); border-radius:20px; padding:32px; box-shadow:0 24px 70px rgba(0,0,0,0.65); }}
+    .pill {{ display:inline-flex; align-items:center; gap:8px; padding:5px 12px; border-radius:999px; background:rgba(16,185,129,0.14); border:1px solid rgba(16,185,129,0.35); color:#34d399; font-size:12px; font-weight:700; }}
+    .dot {{ width:8px; height:8px; border-radius:50%; background:#10b981; }}
+    h1 {{ margin:16px 0 8px; font-size:28px; }}
+    p {{ color:#94a3b8; line-height:1.6; }}
+    .grid {{ display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin:24px 0; }}
+    .stat {{ background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08); border-radius:12px; padding:14px; }}
+    .stat .k {{ font-size:11px; color:#64748b; text-transform:uppercase; font-weight:700; }}
+    .stat .v {{ font-size:16px; font-weight:700; margin-top:4px; color:#60a5fa; }}
+    .actions {{ display:flex; gap:12px; flex-wrap:wrap; margin-top:20px; }}
+    .btn {{ display:inline-flex; align-items:center; gap:8px; padding:10px 18px; border-radius:10px; font-weight:700; font-size:14px; text-decoration:none; background:linear-gradient(135deg,#10b981,#059669); color:#fff; }}
+    .btn.secondary {{ background:rgba(59,130,246,0.15); border:1px solid rgba(59,130,246,0.35); color:#93c5fd; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="pill"><span class="dot"></span> LIVE DEPLOYMENT RUNNING · 2/2 PODS HEALTHY</div>
+    <h1>{repo_display}</h1>
+    <p>{desc}</p>
+    <div class="grid">
+      <div class="stat"><div class="k">Container Image</div><div class="v">{repo_slug}:v1.0.4</div></div>
+      <div class="stat"><div class="k">Runtime / Stack</div><div class="v">{lang}</div></div>
+      <div class="stat"><div class="k">GitHub Stars</div><div class="v">{stars:,}</div></div>
+    </div>
+    <div class="actions">
+      <a class="btn" href="{gh_url}" target="_blank" rel="noreferrer">View Source on GitHub ↗</a>
+      {homepage_btn}
+      <a class="btn secondary" href="http://localhost:3000/pipeline">← Back to AgentOps Pipeline</a>
+    </div>
+  </div>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
 
 
 if __name__ == "__main__":

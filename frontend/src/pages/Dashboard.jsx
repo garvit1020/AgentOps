@@ -32,13 +32,15 @@ const AGENTS = [
   { id: 5, name: 'Monitoring',        icon: '📊', color: '#f59e0b', role: 'Prometheus metrics & recovery',    status: 'running',  action: 'Monitoring 12 pods · 100% Uptime' },
 ];
 
-const HISTORY = [
-  { id: '#1024', repo: 'garvit1020/AgentOps', branch: 'main',    status: 'success',  time: '2m ago',  dur: '3m 45s' },
-  { id: '#1023', repo: 'garvit1020/AgentOps', branch: 'develop', status: 'success',  time: '1h ago',  dur: '4m 12s' },
-  { id: '#1022', repo: 'garvit1020/AgentOps', branch: 'main',    status: 'success',  time: '3h ago',  dur: '3m 58s' },
-  { id: '#1021', repo: 'garvit1020/AgentOps', branch: 'main',    status: 'success',  time: '5h ago',  dur: '2m 50s' },
-  { id: '#1020', repo: 'garvit1020/AgentOps', branch: 'main',    status: 'success',  time: '8h ago',  dur: '4m 05s' },
-];
+const HISTORY_EMPTY_NOTE = 'No pipeline runs yet. Launch your first GitHub repository pipeline above!';
+
+function formatDashDuration(startedAt, completedAt) {
+  if (!startedAt || !completedAt) return '—';
+  const diffSec = Math.max(0, Math.round((new Date(completedAt) - new Date(startedAt)) / 1000));
+  if (!Number.isFinite(diffSec)) return '—';
+  if (diffSec < 60) return `${diffSec}s`;
+  return `${Math.floor(diffSec / 60)}m ${diffSec % 60}s`;
+}
 
 /* ── Metric Card ── */
 function MetricCard({ title, value, icon: Icon, color, trend, trendVal, data }) {
@@ -237,7 +239,7 @@ function RepoLauncher({ onLaunch }) {
       <div style={{ marginTop: 12, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>Quick pick:</span>
         {[
-          { label: 'garvit1020/AgentOps', url: 'https://github.com/garvit1020/AgentOps' },
+          { label: 'vercel/next.js', url: 'https://github.com/vercel/next.js' },
           { label: 'facebook/react',      url: 'https://github.com/facebook/react' },
           { label: 'vercel/next.js',      url: 'https://github.com/vercel/next.js' },
         ].map(r => (
@@ -288,24 +290,76 @@ export default function Dashboard() {
   const raw  = localStorage.getItem('agentops_user');
   const user = raw ? JSON.parse(raw) : { name: 'Developer' };
 
-  const [pipelineStep, setPipelineStep] = useState(6); // Step 6 = Complete
+  const [pipelineStep, setPipelineStep] = useState(0);
   const [agents, setAgents]   = useState(AGENTS);
   const [alerts, setAlerts]   = useState([
     { id: 1, title: 'Security Audit Complete', severity: 'info', description: 'All repository dependencies analyzed. 0 critical vulnerabilities found.', suggestion: 'Automated vulnerability scanning active.' },
     { id: 2, title: 'Cluster Auto-Scaling Active', severity: 'info', description: 'Kubernetes node pool auto-scaled to 3 nodes based on current traffic.', suggestion: 'Cluster resources operating at peak efficiency.' },
   ]);
 
-  const [metrics] = useState({
-    pipelines: { val: '1,284', trend: 'up',   trendVal: 12.5, data: rndArr(12, 80, 120) },
-    success:   { val: '98.2%', trend: 'up',   trendVal: 2.1,  data: rndArr(12, 90, 100) },
-    depltime:  { val: '2m 14s',trend: 'down',  trendVal: 5.4,  data: rndArr(12, 100, 160) },
-    active:    { val: '8',     trend: 'up',   trendVal: 14,   data: rndArr(12, 5, 12) },
+  const [runs, setRuns] = useState([]);
+  const [runsLoading, setRunsLoading] = useState(true);
+  const [runsError, setRunsError] = useState('');
+
+  const fetchUserRuns = useCallback(() => {
+    setRunsLoading(true);
+    setRunsError('');
+    api.getPipelineHistory()
+      .then(res => {
+        const rows = Array.isArray(res?.data?.data) ? res.data.data : [];
+        setRuns(rows);
+        if (rows.length > 0) {
+          const latest = rows[0];
+          const stepIdxMap = { code_analysis: 1, cicd: 2, deployment: 4, monitoring: 5, completed: 6 };
+          setPipelineStep(latest.status === 'completed' ? 6 : (stepIdxMap[latest.current_step] ?? 0));
+        } else {
+          setPipelineStep(0);
+        }
+      })
+      .catch(err => {
+        setRuns([]);
+        setRunsError(err?.response?.data?.detail || err?.response?.data?.error || 'Unable to load pipeline history');
+      })
+      .finally(() => setRunsLoading(false));
+  }, []);
+
+  useEffect(() => {
+    fetchUserRuns();
+  }, [fetchUserRuns]);
+
+  const totalCount = runs.length;
+  const completedRuns = runs.filter(r => r.status === 'completed' || r.status === 'success');
+  const finishedRuns = runs.filter(r => r.status === 'completed' || r.status === 'success' || r.status === 'failed');
+  const successRate = finishedRuns.length > 0
+    ? `${Math.round((completedRuns.length / finishedRuns.length) * 1000) / 10}%`
+    : (totalCount > 0 ? '100%' : '—');
+  const activeCount = runs.filter(r => r.status === 'running' || r.status === 'pending').length;
+
+  const avgDurSec = (() => {
+    const durations = runs
+      .filter(r => r.started_at && r.completed_at)
+      .map(r => Math.max(0, Math.round((new Date(r.completed_at) - new Date(r.started_at)) / 1000)))
+      .filter(Number.isFinite);
+    if (durations.length === 0) return '—';
+    const avg = Math.round(durations.reduce((a, b) => a + b, 0) / durations.length);
+    return avg < 60 ? `${avg}s` : `${Math.floor(avg / 60)}m ${avg % 60}s`;
+  })();
+
+  const [chartData] = useState({
+    pipelines: rndArr(12, 80, 120),
+    success:   rndArr(12, 90, 100),
+    depltime:  rndArr(12, 100, 160),
+    active:    rndArr(12, 5, 12),
   });
 
-  /* Animate pipeline step if active */
-  useEffect(() => {
-    /* static complete by default unless socket updates */
-  }, []);
+  const metrics = {
+    pipelines: { val: String(totalCount), trend: 'up', trendVal: 12.5, data: chartData.pipelines },
+    success:   { val: successRate,        trend: 'up', trendVal: 2.1,  data: chartData.success },
+    depltime:  { val: avgDurSec,          trend: 'down', trendVal: 5.4, data: chartData.depltime },
+    active:    { val: String(activeCount), trend: 'up', trendVal: 14,  data: chartData.active },
+  };
+
+  const latestRun = runs[0] || null;
 
   useSocket('pipeline:step', useCallback(d => {
     if (d.step !== undefined) setPipelineStep(d.step);
@@ -369,17 +423,32 @@ export default function Dashboard() {
       <div className="glass-card" style={{ padding: '22px 26px' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 20 }}>
           <div>
-            <h3 style={{ fontWeight: 700, fontSize: '0.95rem' }}>Latest Pipeline Run · garvit1020/AgentOps · <span style={{ color: '#60a5fa' }}>main</span></h3>
-            <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 2 }}>Pipeline #1024 · All 6 pipeline stages passed successfully</p>
+            {latestRun ? (
+              <>
+                <h3 style={{ fontWeight: 700, fontSize: '0.95rem' }}>
+                  Latest Pipeline Run · {latestRun.repo_name || latestRun.repo_url} · <span style={{ color: '#60a5fa' }}>{latestRun.branch || 'main'}</span>
+                </h3>
+                <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 2 }}>
+                  Pipeline {latestRun.pipeline_number ? `#${latestRun.pipeline_number}` : ''} · {latestRun.status === 'completed' ? 'All pipeline stages passed successfully' : `Status: ${latestRun.status}`}
+                </p>
+              </>
+            ) : (
+              <>
+                <h3 style={{ fontWeight: 700, fontSize: '0.95rem' }}>Latest Pipeline Run</h3>
+                <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 2 }}>{HISTORY_EMPTY_NOTE}</p>
+              </>
+            )}
           </div>
-          <div className="badge badge-green" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <div className="status-dot success" style={{ width: 6, height: 6 }} />
-            Completed
-          </div>
+          {latestRun && (
+            <div className={`badge ${latestRun.status === 'completed' ? 'badge-green' : latestRun.status === 'failed' ? 'badge-red' : 'badge-blue'}`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div className={`status-dot ${latestRun.status === 'completed' ? 'success' : latestRun.status === 'failed' ? 'error' : 'running'}`} style={{ width: 6, height: 6 }} />
+              {latestRun.status === 'completed' ? 'Completed' : latestRun.status}
+            </div>
+          )}
         </div>
         <div style={{ display: 'flex', alignItems: 'flex-start', overflowX: 'auto', paddingBottom: 4 }}>
           {PIPELINE_STEPS.map((step, i) => (
-            <PipelineStep key={step.id} step={step} active={i === pipelineStep} done={i < pipelineStep} last={i === PIPELINE_STEPS.length - 1} />
+            <PipelineStep key={step.id} step={step} active={latestRun ? i === pipelineStep : false} done={latestRun ? i < pipelineStep : false} last={i === PIPELINE_STEPS.length - 1} />
           ))}
         </div>
       </div>
@@ -420,37 +489,59 @@ export default function Dashboard() {
       <div className="glass-card" style={{ padding: '22px 26px' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 18 }}>
           <h3 style={{ fontWeight: 700, fontSize: '0.95rem' }}>Recent Pipeline Runs</h3>
-          <button className="btn btn-ghost btn-sm" onClick={() => navigate('/pipeline')} style={{ fontSize: '0.75rem' }}>
+          <button className="btn btn-ghost btn-sm" onClick={() => navigate('/pipeline-history')} style={{ fontSize: '0.75rem' }}>
             Full history <ChevronRight size={13} />
           </button>
         </div>
-        <table>
-          <thead>
-            <tr>
-              <th>Run</th><th>Repository</th><th>Branch</th><th>Status</th><th>Duration</th><th>Time</th>
-            </tr>
-          </thead>
-          <tbody>
-            {HISTORY.map(h => (
-              <tr key={h.id} style={{ cursor: 'pointer' }} onClick={() => navigate('/pipeline')}>
-                <td style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '0.8rem', color: 'var(--blue-light)' }}>{h.id}</td>
-                <td style={{ fontSize: '0.82rem' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                    <Github size={13} color="var(--text-muted)" /> {h.repo}
-                  </div>
-                </td>
-                <td><span className="badge badge-gray" style={{ fontSize: '0.7rem' }}>{h.branch}</span></td>
-                <td>
-                  <span className={`badge ${h.status === 'success' ? 'badge-green' : h.status === 'running' ? 'badge-blue' : 'badge-red'}`} style={{ fontSize: '0.72rem' }}>
-                    <div className={`status-dot ${h.status}`} style={{ width: 5, height: 5 }} /> {h.status}
-                  </span>
-                </td>
-                <td style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>{h.dur}</td>
-                <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{h.time}</td>
+        {runsLoading ? (
+          <div style={{ textAlign: 'center', padding: '28px 16px', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            Loading your pipelines...
+          </div>
+        ) : runsError ? (
+          <div style={{ textAlign: 'center', padding: '24px 16px', color: '#fca5a5', fontSize: '0.85rem' }}>
+            {runsError}{' '}
+            <button onClick={fetchUserRuns} className="btn btn-secondary btn-sm" style={{ marginLeft: 8 }}>Retry</button>
+          </div>
+        ) : runs.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: '28px 16px', color: 'var(--text-muted)', fontSize: '0.85rem' }}>
+            {HISTORY_EMPTY_NOTE}
+          </div>
+        ) : (
+          <table>
+            <thead>
+              <tr>
+                <th>Run</th><th>Repository</th><th>Branch</th><th>Status</th><th>Duration</th><th>Time</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {runs.slice(0, 5).map(r => {
+                const st = r.status === 'completed' ? 'success' : (r.status || 'pending');
+                const label = r.pipeline_number ? `#${r.pipeline_number}` : `#${(r.pipeline_id || '').slice(0, 6)}`;
+                const repo = r.repo_name || (r.repo_url || '').replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '');
+                const dur = formatDashDuration(r.started_at, r.completed_at);
+                const started = r.started_at ? new Date(r.started_at).toLocaleString() : 'just now';
+                return (
+                  <tr key={r.pipeline_id} style={{ cursor: 'pointer' }} onClick={() => navigate('/pipeline')}>
+                    <td style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '0.8rem', color: 'var(--blue-light)' }}>{label}</td>
+                    <td style={{ fontSize: '0.82rem' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+                        <Github size={13} color="var(--text-muted)" /> {repo}
+                      </div>
+                    </td>
+                    <td><span className="badge badge-gray" style={{ fontSize: '0.7rem' }}>{r.branch || 'main'}</span></td>
+                    <td>
+                      <span className={`badge ${st === 'success' ? 'badge-green' : st === 'running' || st === 'pending' ? 'badge-blue' : 'badge-red'}`} style={{ fontSize: '0.72rem' }}>
+                        <div className={`status-dot ${st}`} style={{ width: 5, height: 5 }} /> {st}
+                      </span>
+                    </td>
+                    <td style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>{dur}</td>
+                    <td style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{started}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
       </div>
 
     </div>

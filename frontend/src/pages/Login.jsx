@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { Bot, Mail, Lock, Eye, EyeOff, ArrowRight, Zap, Shield, Activity, CheckCircle2 } from 'lucide-react';
+import { api } from '../services/api';
 
 const FEATURES = [
   { icon: '🤖', color: '#3b82f6', bg: 'rgba(59,130,246,0.12)', title: 'Orchestrator Agent', desc: 'Coordinates your entire DevOps workflow end-to-end using LangGraph.' },
@@ -23,12 +24,16 @@ export default function Login() {
     setError('');
     if (!form.email || !form.password) { setError('Please fill in all fields.'); return; }
     setLoading(true);
-    /* Simulate auth — replace with real API call */
-    await new Promise(r => setTimeout(r, 1400));
-    setLoading(false);
-    // Save user to localStorage for demo
-    localStorage.setItem('agentops_user', JSON.stringify({ email: form.email, name: form.email.split('@')[0] }));
-    navigate('/dashboard');
+    try {
+      const res = await api.login({ email: form.email.trim(), password: form.password });
+      localStorage.setItem('agentops_token', res.data.token);
+      localStorage.setItem('agentops_user', JSON.stringify(res.data.user));
+      setLoading(false);
+      navigate('/dashboard');
+    } catch (err) {
+      setLoading(false);
+      setError(err?.response?.data?.detail || err?.response?.data?.error || 'Invalid email or password. Please register first if you are a new user.');
+    }
   };
 
   return (

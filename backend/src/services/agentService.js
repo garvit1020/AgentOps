@@ -2,7 +2,7 @@ import axios from 'axios';
 import { broadcast } from './websocketService.js';
 import * as db from '../db/database.js';
 
-const AGENT_URL = process.env.AGENT_SERVER_URL || process.env.AGENT_URL || 'http://localhost:8000';
+const AGENT_URL = process.env.AGENT_SERVER_URL || process.env.AGENT_URL || 'http://127.0.0.1:8000';
 const DEMO_MODE = process.env.DEMO_MODE === 'true';
 
 const agentApi = axios.create({ baseURL: AGENT_URL, timeout: 8000 });
@@ -143,17 +143,17 @@ async function pollPipelineStatus(pipelineId) {
 }
 
 // ─── Exports ─────────────────────────────────────────────────────────────────
-export async function triggerPipeline(repoUrl, branch = 'main') {
-  const pipelineId = `pipe_${Date.now()}`;
+export async function triggerPipeline(repoUrl, branch = 'main', userId = null, existingPipelineId = null) {
+  const pipelineId = existingPipelineId || `pipe_${Date.now()}`;
 
   // Try Python agent server first
   try {
     const { data } = await agentApi.post('/api/pipeline/trigger', { repo_url: repoUrl, branch });
     const realId = data.pipeline_id || pipelineId;
-    broadcast('pipeline:started', { pipeline_id: realId, repo_url: repoUrl, branch, timestamp: new Date().toISOString() });
-    broadcast('log:new', { pipeline_id: realId, agent: 'Orchestrator', level: 'INFO', message: `Pipeline ${realId} triggered via AI agents`, timestamp: new Date().toLocaleTimeString() });
+    broadcast('pipeline:started', { pipeline_id: pipelineId, repo_url: repoUrl, branch, timestamp: new Date().toISOString() });
+    broadcast('log:new', { pipeline_id: pipelineId, agent: 'Orchestrator', level: 'INFO', message: `Pipeline ${pipelineId} triggered via AI agents`, timestamp: new Date().toLocaleTimeString() });
     pollPipelineStatus(realId);
-    return realId;
+    return pipelineId;
   } catch (err) {
     // Agent server offline — run demo simulation in background
     console.log('[AgentService] Agent server offline — running demo pipeline simulation');

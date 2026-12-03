@@ -1,19 +1,24 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Play, Bell, Wifi, WifiOff, Github, Search, X, ChevronDown, Settings, User } from 'lucide-react';
+import { Play, Bell, Wifi, WifiOff, Github, Search, X, ChevronDown, Settings, User, Command } from 'lucide-react';
 import { socket } from '../services/websocket';
 import { api } from '../services/api';
+import ThemeSwitcher from './ThemeSwitcher';
 
 const PAGE_TITLES = {
-  '/dashboard':   { title: 'Overview Dashboard',  sub: 'Real-time pipeline & agent status' },
-  '/pipeline':    { title: 'Pipeline Center',      sub: 'Monitor & trigger CI/CD runs' },
-  '/agents':      { title: 'AI Agents',            sub: 'LangGraph agent orchestration' },
-  '/deployments': { title: 'Deployments',          sub: 'Docker & Kubernetes deployments' },
+  '/dashboard':        { title: 'Overview Dashboard',  sub: 'Real-time pipeline & agent status' },
+  '/pipeline':         { title: 'Create Pipeline',     sub: 'Launch & monitor CI/CD runs' },
+  '/pipeline-history': { title: 'Pipeline History',    sub: 'Saved pipelines, execution logs & reruns' },
+  '/agents':           { title: 'AI Agents',           sub: 'LangGraph agent orchestration' },
+  '/deployments': { title: 'Deployments',          sub: 'Multi-cloud & Kubernetes deployments' },
   '/monitoring':  { title: 'Monitoring',           sub: 'Prometheus · Grafana · Loki' },
-  '/logs':        { title: 'Live Logs',            sub: 'Real-time agent & pipeline logs' },
+  '/finops':      { title: 'FinOps AI',            sub: 'Kubernetes cost optimization' },
+  '/logs':        { title: 'Logs & Terminal',      sub: 'Real-time logs & interactive shell' },
+  '/team':        { title: 'Team & RBAC',          sub: 'Workspace members & shareable reports' },
+  '/settings':    { title: 'Settings',             sub: 'Themes, webhooks & platform config' },
 };
 
-export default function Header() {
+export default function Header({ onOpenCmd }) {
   const location  = useLocation();
   const navigate  = useNavigate();
   const [time, setTime]           = useState(new Date());
@@ -22,11 +27,7 @@ export default function Header() {
   const [repoUrl, setRepoUrl]     = useState('');
   const [branch, setBranch]       = useState('main');
   const [launching, setLaunching] = useState(false);
-  const [notifications, setNotifications] = useState([
-    { id: 1, msg: 'Pipeline #1024 completed successfully', time: '2m ago', color: '#10b981' },
-    { id: 2, msg: 'Code Analysis: score 91/100',           time: '5m ago', color: '#3b82f6' },
-    { id: 3, msg: 'Deployed agentops:v1.2.0 to K8s',       time: '8m ago', color: '#8b5cf6' },
-  ]);
+  const [notifications, setNotifications] = useState([]);
   const [showNotifs, setShowNotifs] = useState(false);
   const [showProfile, setShowProfile] = useState(false);
   const triggerRef = useRef(null);
@@ -37,9 +38,30 @@ export default function Header() {
 
   useEffect(() => {
     const timer = setInterval(() => setTime(new Date()), 1000);
+    const checkHealth = () => {
+      api.getHealth().then(() => setConnected(true)).catch(() => setConnected(socket.connected));
+    };
+    checkHealth();
+    const healthTimer = setInterval(checkHealth, 15000);
+
+    api.getPipelineHistory({ limit: 5 })
+      .then(res => {
+        const rows = Array.isArray(res?.data?.data) ? res.data.data : [];
+        setNotifications(rows.map(r => {
+          const ok = r.status === 'completed' || r.status === 'success';
+          const num = r.pipeline_number ? `#${r.pipeline_number}` : '';
+          return {
+            id: r.pipeline_id,
+            color: ok ? '#10b981' : r.status === 'failed' ? '#ef4444' : '#3b82f6',
+            msg: `Pipeline ${num} (${r.repo_name || 'repo'}) — ${r.status}`,
+            time: r.started_at ? new Date(r.started_at).toLocaleTimeString() : 'recent',
+          };
+        }));
+      })
+      .catch(() => {});
+
     const onConnect    = () => setConnected(true);
     const onDisconnect = () => setConnected(false);
-    setConnected(socket.connected);
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
     socket.on('pipeline:completed', d => {
@@ -48,7 +70,12 @@ export default function Header() {
         msg: `Pipeline ${d.success ? 'completed' : 'failed'}`, time: 'just now'
       }, ...n].slice(0, 8));
     });
-    return () => { clearInterval(timer); socket.off('connect', onConnect); socket.off('disconnect', onDisconnect); };
+    return () => {
+      clearInterval(timer);
+      clearInterval(healthTimer);
+      socket.off('connect', onConnect);
+      socket.off('disconnect', onDisconnect);
+    };
   }, []);
 
   /* Close dropdowns on outside click */
@@ -93,6 +120,25 @@ export default function Header() {
 
       {/* Right — controls */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+
+        {/* Cmd+K Quick Trigger */}
+        {onOpenCmd && (
+          <button
+            onClick={onOpenCmd}
+            title="Open Command Palette (Ctrl+K / Cmd+K)"
+            style={{
+              display: 'flex', alignItems: 'center', gap: 6,
+              padding: '5px 10px', borderRadius: 8,
+              background: 'rgba(255,255,255,0.05)', border: '1px solid var(--border)',
+              color: 'var(--text-secondary)', fontSize: '0.72rem', fontWeight: 600,
+            }}
+          >
+            <Command size={12} /> <span>⌘K</span>
+          </button>
+        )}
+
+        {/* Theme Toggle */}
+        <ThemeSwitcher compact />
 
         {/* Clock */}
         <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', fontFamily: 'JetBrains Mono, monospace', minWidth: 72 }}>
@@ -176,7 +222,7 @@ export default function Header() {
                       style={{ fontSize: '0.82rem' }}
                     />
                     <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
-                      {['https://github.com/garvit1020/AgentOps', 'https://github.com/facebook/react'].map(r => (
+                      {['https://github.com/vercel/next.js', 'https://github.com/facebook/react'].map(r => (
                         <button key={r} onClick={() => setRepoUrl(r)}
                           style={{
                             fontSize: '0.65rem', padding: '3px 9px', borderRadius: 99, cursor: 'pointer',

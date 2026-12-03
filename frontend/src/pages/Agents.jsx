@@ -13,7 +13,7 @@ const AGENTS_DATA = [
     lastAction: 'Routed from code_analysis → cicd node',
     capabilities: ['Workflow orchestration', 'Error handling', 'Retry logic', 'State management', 'Recovery decisions'],
     logs: [
-      { t: '18:24:01', msg: 'Pipeline #1024 started for garvit1020/AgentOps@main', level: 'info' },
+      { t: '18:24:01', msg: 'Pipeline #1024 started for vercel/next.js@main', level: 'info' },
       { t: '18:24:02', msg: 'Dispatching to code_analysis node...', level: 'info' },
       { t: '18:24:18', msg: 'code_analysis → success, routing to cicd', level: 'info' },
       { t: '18:24:19', msg: 'Dispatching to cicd node...', level: 'info' },
@@ -44,7 +44,7 @@ const AGENTS_DATA = [
     tools: ['trigger_github_actions', 'check_workflow_status', 'get_recent_commits'],
     model: 'llama-3.1-70b-versatile (Groq)',
     runs: 1021, successRate: 96.8, avgTime: '3m 45s',
-    lastAction: 'Triggered workflow ci.yml on garvit1020/AgentOps',
+    lastAction: 'Triggered workflow ci.yml on vercel/next.js',
     capabilities: ['GitHub Actions triggering', 'Build monitoring', 'Test result parsing', 'YAML generation', 'Failure analysis'],
     logs: [
       { t: '18:24:19', msg: 'Triggering GitHub Actions workflow: ci.yml', level: 'info' },

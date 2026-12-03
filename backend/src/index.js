@@ -14,6 +14,7 @@ import { initWebSocket } from './services/websocketService.js';
 import { checkAgentHealth } from './services/agentService.js';
 
 // Routers
+import authRouter from './routes/auth.js';
 import webhookRouter from './routes/webhook.js';
 import pipelineRouter from './routes/pipeline.js';
 import agentsRouter from './routes/agents.js';
@@ -27,7 +28,10 @@ const app = express();
 const server = http.createServer(app);
 
 // Middleware
-app.use(cors({ origin: '*' }));
+const corsOrigin = process.env.CORS_ORIGINS
+  ? process.env.CORS_ORIGINS.split(',').map(s => s.trim()).filter(Boolean)
+  : '*';
+app.use(cors({ origin: corsOrigin }));
 // Express JSON middleware is attached globally, EXCEPT we need raw body for github webhook.
 // So we use it conditionally or it's handled inside the webhook route.
 // Actually, it's easier to apply express.json() but skip it for /api/webhook/github.
@@ -48,6 +52,7 @@ console.log('Initializing WebSocket server...');
 initWebSocket(server);
 
 // Routes
+app.use('/api/auth', authRouter);
 app.use('/api/webhook', webhookRouter);
 app.use('/api/pipeline', pipelineRouter);
 app.use('/api/agents', agentsRouter);

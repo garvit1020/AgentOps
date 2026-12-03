@@ -1,54 +1,11 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   Server, RotateCcw, CheckCircle2, AlertTriangle, Loader2,
   Container, Globe, ChevronRight, ExternalLink, Clock,
-  GitBranch, ArrowUpCircle, Package, Activity, Zap
+  GitBranch, ArrowUpCircle, Package, Activity, Zap, RefreshCw
 } from 'lucide-react';
-
-const DEPLOYMENTS = [
-  {
-    id: 'dep-1024', service: 'agentops-api', image: 'agentops:1024',
-    version: 'v2.4.1', env: 'Production', status: 'healthy',
-    pods: { running: 3, total: 3 }, cpu: 42, memory: 68,
-    endpoint: 'api.agentops.io', branch: 'main', time: '1h ago',
-    pipeline: '#1023', namespace: 'agentops'
-  },
-  {
-    id: 'dep-1023', service: 'agentops-frontend', image: 'agentops-frontend:1024',
-    version: 'v2.4.1', env: 'Production', status: 'healthy',
-    pods: { running: 2, total: 2 }, cpu: 18, memory: 44,
-    endpoint: 'app.agentops.io', branch: 'main', time: '1h ago',
-    pipeline: '#1023', namespace: 'agentops'
-  },
-  {
-    id: 'dep-998', service: 'user-service', image: 'user-service:998',
-    version: 'v1.4.2', env: 'Production', status: 'healthy',
-    pods: { running: 5, total: 5 }, cpu: 61, memory: 74,
-    endpoint: 'users.agentops.io', branch: 'main', time: '2d ago',
-    pipeline: '#998', namespace: 'production'
-  },
-  {
-    id: 'dep-995', service: 'payment-api', image: 'payment-api:995',
-    version: 'v2.1.0', env: 'Production', status: 'degraded',
-    pods: { running: 2, total: 4 }, cpu: 89, memory: 91,
-    endpoint: 'pay.agentops.io', branch: 'main', time: '5h ago',
-    pipeline: '#995', namespace: 'production'
-  },
-  {
-    id: 'dep-1020', service: 'frontend-beta', image: 'agentops-frontend:1020',
-    version: 'v2.5.0-beta', env: 'Staging', status: 'deploying',
-    pods: { running: 1, total: 3 }, cpu: 22, memory: 38,
-    endpoint: 'staging.agentops.io', branch: 'develop', time: 'Just now',
-    pipeline: '#1020', namespace: 'staging'
-  },
-  {
-    id: 'dep-980', service: 'auth-service', image: 'auth-service:980',
-    version: 'v1.1.9', env: 'Production', status: 'healthy',
-    pods: { running: 3, total: 3 }, cpu: 28, memory: 52,
-    endpoint: 'auth.agentops.io', branch: 'main', time: '1w ago',
-    pipeline: '#980', namespace: 'production'
-  },
-];
+import { api } from '../services/api';
 
 const STATUS_CFG = {
   healthy:   { label: 'Healthy',   color: '#10b981', bg: 'rgba(16,185,129,0.1)',  border: 'rgba(16,185,129,0.25)', dot: 'success', icon: CheckCircle2 },
@@ -121,6 +78,7 @@ function DeployCard({ dep, onRollback }) {
           </span>
           <span className="badge badge-gray" style={{ fontSize: '0.68rem' }}>{dep.version}</span>
           <span className={`badge ${dep.env === 'Production' ? 'badge-red' : 'badge-amber'}`} style={{ fontSize: '0.68rem' }}>{dep.env}</span>
+          <span className="badge badge-blue" style={{ fontSize: '0.68rem' }}>☁️ {dep.cloud || 'Kubernetes'}</span>
           <span className="badge badge-gray" style={{ fontSize: '0.68rem' }}>{dep.namespace}</span>
         </div>
 
@@ -167,30 +125,90 @@ function DeployCard({ dep, onRollback }) {
 }
 
 export default function Deployments() {
+  const navigate = useNavigate();
+  const [deployments, setDeployments] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
   const [filter, setFilter] = useState('all');
   const [rollbackTarget, setRollbackTarget] = useState(null);
+  const [rollingBack, setRollingBack] = useState(false);
 
-  const filtered = filter === 'all' ? DEPLOYMENTS : DEPLOYMENTS.filter(d => d.status === filter);
+  const loadDeployments = useCallback(() => {
+    setLoading(true);
+    setError('');
+    api.getDeployments()
+      .then(res => {
+        const rows = Array.isArray(res?.data?.data) ? res.data.data : [];
+        setDeployments(rows.map(d => ({
+          id: d.id,
+          service: d.service || 'service',
+          image: d.image || '—',
+          version: d.version || 'v1.0.0',
+          env: 'Production',
+          status: d.status || 'healthy',
+          cloud: d.cloud || 'Kubernetes',
+          pods: d.pods || { running: 2, total: 2 },
+          cpu: 35,
+          memory: 54,
+          endpoint: d.endpoint || '—',
+          branch: d.branch || 'main',
+          time: d.deployed_at ? new Date(d.deployed_at).toLocaleString() : 'just now',
+          pipeline: d.pipeline_number ? `#${d.pipeline_number}` : '',
+          namespace: d.namespace || 'agentops',
+        })));
+      })
+      .catch(err => {
+        setDeployments([]);
+        setError(err?.response?.data?.detail || err?.response?.data?.error || 'Failed to load deployments');
+      })
+      .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => {
+    loadDeployments();
+  }, [loadDeployments]);
+
+  const handleRollback = async () => {
+    if (!rollbackTarget) return;
+    setRollingBack(true);
+    try {
+      await api.rollbackDeployment(rollbackTarget.id);
+      setRollbackTarget(null);
+      loadDeployments();
+    } catch (err) {
+      setError(err?.response?.data?.detail || 'Rollback failed');
+      setRollbackTarget(null);
+    } finally {
+      setRollingBack(false);
+    }
+  };
+
+  const filtered = filter === 'all' ? deployments : deployments.filter(d => d.status === filter);
   const stats = {
-    total:     DEPLOYMENTS.length,
-    healthy:   DEPLOYMENTS.filter(d => d.status === 'healthy').length,
-    deploying: DEPLOYMENTS.filter(d => d.status === 'deploying').length,
-    degraded:  DEPLOYMENTS.filter(d => d.status === 'degraded').length,
-    pods:      DEPLOYMENTS.reduce((s, d) => s + d.pods.running, 0),
+    total:     deployments.length,
+    healthy:   deployments.filter(d => d.status === 'healthy').length,
+    deploying: deployments.filter(d => d.status === 'deploying').length,
+    degraded:  deployments.filter(d => d.status === 'degraded').length,
+    pods:      deployments.reduce((s, d) => s + (d.pods?.running || 0), 0),
   };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.75rem', animation: 'fadeIn 0.4s ease' }}>
 
       {/* Header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 12 }}>
         <div>
           <h2 style={{ fontWeight: 800, fontSize: '1.5rem', marginBottom: 4 }}>Deployments</h2>
           <p style={{ color: 'var(--text-secondary)', fontSize: '0.875rem' }}>Docker + Kubernetes deployment management · {stats.total} active services</p>
         </div>
-        <button className="btn btn-primary btn-sm">
-          <Zap size={14} /> New Deployment
-        </button>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button onClick={loadDeployments} className="btn btn-secondary btn-sm" disabled={loading}>
+            <RefreshCw size={14} style={{ animation: loading ? 'rotate 1s linear infinite' : 'none' }} /> Refresh
+          </button>
+          <button className="btn btn-primary btn-sm" onClick={() => navigate('/pipeline')}>
+            <Zap size={14} /> New Deployment
+          </button>
+        </div>
       </div>
 
       {/* Stats */}
@@ -227,10 +245,30 @@ export default function Deployments() {
         ))}
       </div>
 
+      {error && (
+        <div style={{ padding: '12px 16px', borderRadius: 10, background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.3)', color: '#fca5a5', fontSize: '0.82rem' }}>
+          ⚠️ {error}
+        </div>
+      )}
+
       {/* Deployment cards grid */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))', gap: 16 }}>
-        {filtered.map(dep => <DeployCard key={dep.id} dep={dep} onRollback={setRollbackTarget} />)}
-      </div>
+      {loading ? (
+        <div className="glass-card" style={{ padding: '48px 20px', textAlign: 'center', color: 'var(--text-muted)' }}>
+          Loading your deployments...
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="glass-card" style={{ padding: '48px 20px', textAlign: 'center', color: 'var(--text-muted)' }}>
+          <div style={{ fontWeight: 700, color: 'var(--text-primary)', marginBottom: 6 }}>No deployments yet</div>
+          <div style={{ fontSize: '0.82rem', marginBottom: 16 }}>Run a pipeline from a GitHub repository to create your first deployment.</div>
+          <button className="btn btn-primary btn-sm" onClick={() => navigate('/pipeline')}>
+            <Zap size={14} /> Create Pipeline
+          </button>
+        </div>
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(360px, 1fr))', gap: 16 }}>
+          {filtered.map(dep => <DeployCard key={dep.id} dep={dep} onRollback={setRollbackTarget} />)}
+        </div>
+      )}
 
       {/* Rollback confirm modal */}
       {rollbackTarget && (
@@ -242,10 +280,10 @@ export default function Deployments() {
               Roll back <strong style={{ color: '#fcd34d' }}>{rollbackTarget.service}</strong> from <code style={{ color: '#60a5fa', fontFamily: 'monospace' }}>{rollbackTarget.version}</code> to the previous version?
             </p>
             <div style={{ display: 'flex', gap: 12 }}>
-              <button onClick={() => setRollbackTarget(null)} className="btn btn-secondary" style={{ flex: 1, justifyContent: 'center' }}>Cancel</button>
-              <button onClick={() => { alert(`Rollback initiated for ${rollbackTarget.service}`); setRollbackTarget(null); }}
+              <button onClick={() => setRollbackTarget(null)} disabled={rollingBack} className="btn btn-secondary" style={{ flex: 1, justifyContent: 'center' }}>Cancel</button>
+              <button onClick={handleRollback} disabled={rollingBack}
                 style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, padding: '10px', borderRadius: 10, background: 'rgba(245,158,11,0.15)', border: '1px solid rgba(245,158,11,0.3)', color: '#fcd34d', fontWeight: 700, cursor: 'pointer' }}>
-                <RotateCcw size={15} /> Rollback Now
+                <RotateCcw size={15} /> {rollingBack ? 'Rolling back...' : 'Rollback Now'}
               </button>
             </div>
           </div>

@@ -1,4 +1,7 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { useLocation } from 'react-router-dom';
+import LiveTerminal from '../components/LiveTerminal';
+import { api, WS_BASE_URL } from '../services/api';
 
 const styles = {
   container: {
@@ -131,29 +134,7 @@ const styles = {
   }
 };
 
-const AGENTS = ['Orchestrator', 'CodeAnalysis', 'CI', 'CD', 'Deployment', 'Monitoring'];
-const LEVELS = ['info', 'warn', 'error', 'debug'];
-const MESSAGES = [
-  'Starting new deployment sequence',
-  'Analyzing code complexity metrics',
-  'Failed to connect to database cluster',
-  'Retrying connection in 5 seconds...',
-  'Build successful in 45.2s',
-  'Cache miss for artifact v2.1.4',
-  'Scaling up worker nodes to 5',
-  'Memory usage exceeded 80% threshold',
-  'Health check passed for all services',
-  'Updating routing configuration',
-];
-
-const generateLog = (id) => {
-  const level = LEVELS[Math.floor(Math.random() * LEVELS.length)];
-  const agent = AGENTS[Math.floor(Math.random() * AGENTS.length)];
-  const message = MESSAGES[Math.floor(Math.random() * MESSAGES.length)];
-  const time = new Date().toLocaleTimeString([], { hour12: false });
-  
-  return { id, timestamp: time, level, agent, message };
-};
+const AGENTS = ['Orchestrator', 'Code Analysis', 'CI/CD', 'Deployment', 'Monitoring', 'System'];
 
 const LEVEL_COLORS = {
   all: '255, 255, 255',
@@ -164,34 +145,58 @@ const LEVEL_COLORS = {
 };
 
 export default function Logs() {
+  const location = useLocation();
+  const [activeTab, setActiveTab] = useState(location.state?.tab === 'terminal' ? 'terminal' : 'logs');
   const [logs, setLogs] = useState([]);
   const [isPaused, setIsPaused] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeLevel, setActiveLevel] = useState('all');
   const [activeAgent, setActiveAgent] = useState('All');
+  const [loading, setLoading] = useState(true);
   const terminalRef = useRef(null);
-  
-  // Initial logs
-  useEffect(() => {
-    const initial = Array.from({length: 50}, (_, i) => generateLog(i));
-    setLogs(initial);
+
+  const loadLogs = useCallback(() => {
+    setLoading(true);
+    api.getLogs({ limit: 200 })
+      .then(res => {
+        const rows = Array.isArray(res?.data?.data) ? res.data.data : [];
+        setLogs(rows);
+      })
+      .catch(() => setLogs([]))
+      .finally(() => setLoading(false));
   }, []);
 
-  // Live streaming
+  // Load persisted logs for the authenticated user
+  useEffect(() => {
+    loadLogs();
+  }, [loadLogs]);
+
+  // Live streaming via authenticated WebSocket
   useEffect(() => {
     if (isPaused) return;
-    
-    const interval = setInterval(() => {
-      setLogs(prev => {
-        const newLog = generateLog(prev.length > 0 ? prev[prev.length - 1].id + 1 : 1);
-        const newLogs = [...prev, newLog];
-        if (newLogs.length > 200) return newLogs.slice(newLogs.length - 200);
-        return newLogs;
-      });
-    }, 1500);
-    
-    return () => clearInterval(interval);
+    let ws = null;
+    try {
+      const token = localStorage.getItem('agentops_token') || '';
+      ws = new WebSocket(`${WS_BASE_URL}/ws?token=${encodeURIComponent(token)}`);
+      ws.onmessage = (evt) => {
+        try {
+          const pkt = JSON.parse(evt.data);
+          if (pkt.event === 'log:new' && pkt.data) {
+            const d = pkt.data;
+            const entry = {
+              id: `${d.pipeline_id || 'live'}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              timestamp: d.timestamp || new Date().toLocaleTimeString(),
+              agent: d.agent || 'System',
+              level: (d.level || 'info').toLowerCase(),
+              message: d.message || '',
+            };
+            setLogs(prev => [...prev.slice(-199), entry]);
+          }
+        } catch {}
+      };
+    } catch {}
+    return () => { try { ws?.close(); } catch {} };
   }, [isPaused]);
 
   // Auto scroll
@@ -222,15 +227,51 @@ export default function Logs() {
   };
 
   const handleExport = () => {
-    alert('Logs exported to CSV');
+    const header = 'timestamp,agent,level,message\n';
+    const csv = header + filteredLogs.map(l =>
+      [l.timestamp, l.agent, l.level, l.message]
+        .map(v => `"${String(v ?? '').replace(/"/g, '""')}"`)
+        .join(',')
+    ).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `agentops-logs-${Date.now()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
     <div style={styles.container}>
       <div style={styles.header}>
         <div style={styles.titleContainer}>
-          <h1 style={styles.title}>System Logs</h1>
-          <span style={styles.logCount}>Showing {filteredLogs.length} of {logs.length} logs</span>
+          <h1 style={styles.title}>System Logs &amp; Shell</h1>
+          <div style={{ display: 'flex', gap: 6, marginLeft: 8 }}>
+            <button
+              onClick={() => setActiveTab('logs')}
+              style={{
+                ...styles.button,
+                background: activeTab === 'logs' ? 'rgba(59,130,246,0.22)' : 'rgba(255,255,255,0.05)',
+                borderColor: activeTab === 'logs' ? 'rgba(59,130,246,0.5)' : 'rgba(255,255,255,0.1)',
+              }}
+            >
+              Live Logs
+            </button>
+            <button
+              onClick={() => setActiveTab('terminal')}
+              style={{
+                ...styles.button,
+                background: activeTab === 'terminal' ? 'rgba(59,130,246,0.22)' : 'rgba(255,255,255,0.05)',
+                borderColor: activeTab === 'terminal' ? 'rgba(59,130,246,0.5)' : 'rgba(255,255,255,0.1)',
+              }}
+            >
+              Interactive Terminal
+            </button>
+          </div>
+          {activeTab === 'logs' && (
+            <span style={styles.logCount}>Showing {filteredLogs.length} of {logs.length} logs</span>
+          )}
         </div>
         
         <div style={styles.controls}>
@@ -258,41 +299,51 @@ export default function Logs() {
         </div>
       </div>
 
-      <div style={styles.filtersContainer}>
-        {['all', 'info', 'warn', 'error', 'debug'].map(level => (
-          <button 
-            key={level}
-            style={styles.filterBtn(activeLevel === level, LEVEL_COLORS[level])}
-            onClick={() => setActiveLevel(level)}
-          >
-            {level.toUpperCase()}
-          </button>
-        ))}
-        <div style={{flex: 1}}></div>
-        <button 
-          style={{...styles.filterBtn(autoScroll, '255,255,255'), border: 'none'}}
-          onClick={() => setAutoScroll(!autoScroll)}
-        >
-          {autoScroll ? '↓ Auto-scroll ON' : 'Auto-scroll OFF'}
-        </button>
-      </div>
-
-      <div style={styles.terminalContainer} ref={terminalRef}>
-        {filteredLogs.length === 0 ? (
-          <div style={styles.emptyState}>
-            <p>No logs found matching your filters.</p>
+      {activeTab === 'terminal' ? (
+        <LiveTerminal />
+      ) : (
+        <>
+          <div style={styles.filtersContainer}>
+            {['all', 'info', 'warn', 'error', 'debug'].map(level => (
+              <button 
+                key={level}
+                style={styles.filterBtn(activeLevel === level, LEVEL_COLORS[level])}
+                onClick={() => setActiveLevel(level)}
+              >
+                {level.toUpperCase()}
+              </button>
+            ))}
+            <div style={{flex: 1}}></div>
+            <button 
+              style={{...styles.filterBtn(autoScroll, '255,255,255'), border: 'none'}}
+              onClick={() => setAutoScroll(!autoScroll)}
+            >
+              {autoScroll ? '↓ Auto-scroll ON' : 'Auto-scroll OFF'}
+            </button>
           </div>
-        ) : (
-          filteredLogs.map(log => (
-            <div key={log.id} style={styles.logLine}>
-              <span style={styles.timestamp}>[{log.timestamp}]</span>
-              <span style={styles.agent}>[{log.agent}]</span>
-              <span style={getLevelStyle(log.level)}>[{log.level.toUpperCase()}]</span>
-              <span style={styles.message}>{log.message}</span>
-            </div>
-          ))
-        )}
-      </div>
+
+          <div style={styles.terminalContainer} ref={terminalRef}>
+            {loading ? (
+              <div style={styles.emptyState}>
+                <p>Loading your pipeline logs...</p>
+              </div>
+            ) : filteredLogs.length === 0 ? (
+              <div style={styles.emptyState}>
+                <p>{logs.length === 0 ? 'No execution logs yet. Run a pipeline to see live logs here.' : 'No logs found matching your filters.'}</p>
+              </div>
+            ) : (
+              filteredLogs.map(log => (
+                <div key={log.id} style={styles.logLine}>
+                  <span style={styles.timestamp}>[{log.timestamp}]</span>
+                  <span style={styles.agent}>[{log.agent}]</span>
+                  <span style={getLevelStyle(log.level)}>[{log.level.toUpperCase()}]</span>
+                  <span style={styles.message}>{log.message}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </>
+      )}
     </div>
   );
 }

@@ -3,10 +3,15 @@ import {
   Play, Github, Clock, CheckCircle2, XCircle,
   Loader2, ChevronDown, Terminal, GitBranch,
   RefreshCw, Circle, Star, GitFork, Globe,
-  FileCode2, Shield, Zap, Package, AlertCircle
+  FileCode2, Shield, Zap, Package, AlertCircle,
+  Bot, Network, ListChecks, GitPullRequest
 } from 'lucide-react';
-import { api } from '../services/api';
+import { api, WS_BASE_URL } from '../services/api';
 import { socket } from '../services/websocket';
+import AutoFixPanel from '../components/AutoFixPanel';
+import PipelineDAG from '../components/PipelineDAG';
+import CloudSelector from '../components/CloudSelector';
+import WebhookNotifier from '../components/WebhookNotifier';
 
 /* ─── Step metadata ─────────────────────────────────────────────────────── */
 const STEPS_META = [
@@ -22,18 +27,15 @@ const STEPS_META = [
 const STEP_ORDER = ['code_analysis', 'cicd', 'deployment', 'monitoring'];
 const freshSteps = () => ({ code_analysis: 'idle', cicd: 'idle', deployment: 'idle', monitoring: 'idle' });
 
-/* ─── Past history runs (static, with full result output) ─────────────── */
-const HISTORY_RUNS = [
-  { id: 'h3', label: '#1023', repo: 'garvit1020/AgentOps', branch: 'develop', status: 'success', started: '1 hr ago',  dur: '4m 12s',
-    steps: { code_analysis:'success', cicd:'success', deployment:'success', monitoring:'success' },
-    _result: { code_score: 91, build_number: '1023', image: 'agentops:v1.0.3', endpoint: 'https://agentops.agentops.local', namespace: 'agentops', pods: '2/2', tests: '48/48', summary: 'Code analysis passed. All 48 unit tests passed. Docker image agentops:v1.0.3 built (184MB) and pushed. 2 Kubernetes pods running in agentops namespace.' } },
-  { id: 'h2', label: '#1022', repo: 'garvit1020/AgentOps', branch: 'main',    status: 'success', started: '3 hr ago',  dur: '3m 58s',
-    steps: { code_analysis:'success', cicd:'success', deployment:'success', monitoring:'success' },
-    _result: { code_score: 95, build_number: '1022', image: 'agentops:v1.0.2', endpoint: 'https://agentops.agentops.local', namespace: 'agentops', pods: '2/2', tests: '45/45', summary: 'Security scan: 0 vulnerabilities. All 45 tests passed in 38s. Docker image agentops:v1.0.2 deployed to 2 Kubernetes replicas. Uptime 100%.' } },
-  { id: 'h1', label: '#1021', repo: 'garvit1020/AgentOps', branch: 'hotfix',  status: 'failed',  started: '5 hr ago',  dur: '1m 22s',
-    steps: { code_analysis:'success', cicd:'failed', deployment:'idle', monitoring:'idle' },
-    _result: { code_score: 78, build_number: '1021', image: null, endpoint: null, namespace: 'agentops', pods: '0/2', tests: '31/45', summary: 'Build failed at CI/CD step. 31/45 tests passed. Missing JWT_SECRET env variable in GitHub Actions secrets. Deployment skipped.' } },
-];
+function formatDuration(startedAt, completedAt) {
+  if (!startedAt || !completedAt) return '—';
+  const diffSec = Math.max(0, Math.round((new Date(completedAt) - new Date(startedAt)) / 1000));
+  if (!Number.isFinite(diffSec)) return '—';
+  if (diffSec < 60) return `${diffSec}s`;
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  return `${mins}m ${secs}s`;
+}
 
 /* ─── Repo Preview Card ──────────────────────────────────────────────────── */
 function RepoPreview({ info, loading }) {
@@ -153,7 +155,7 @@ function ResultCard({ run }) {
     code_score:   run.status === 'failed' ? 62 : 94,
     build_number: run.label ? run.label.replace('#','') : '1024',
     image:        run.status === 'failed' ? null : `${cleanRepo}:v1.0.4`,
-    endpoint:     run.status === 'failed' ? null : `https://${cleanRepo}.agentops.local`,
+    endpoint:     run.status === 'failed' ? null : `http://localhost:8000/live/${cleanRepo}?repo=${encodeURIComponent(run.repo || cleanRepo)}`,
     namespace:    'agentops',
     pods:         run.status === 'failed' ? '0/2' : '2/2',
     tests:        run.status === 'failed' ? '31/45' : '48/48',
@@ -268,9 +270,27 @@ function ResultCard({ run }) {
 }
 
 /* ─── Main Page ──────────────────────────────────────────────────────────── */
+const getUserKey = () => {
+  try {
+    const u = JSON.parse(localStorage.getItem('agentops_user') || 'null');
+    return (u?.id || u?.email || u?.name || 'guest').toLowerCase().replace(/[^a-z0-9@._-]/g, '_');
+  } catch {
+    return 'guest';
+  }
+};
+
 export default function Pipeline() {
-  const [repoUrl, setRepoUrl]     = useState('');
-  const [branch, setBranch]       = useState('main');
+  const userKey = getUserKey();
+  const repoKey = `agentops_last_repo_url_${userKey}`;
+  const branchKey = `agentops_last_branch_${userKey}`;
+
+  const [repoUrl, setRepoUrl]     = useState(() => localStorage.getItem(repoKey) || '');
+  const [branch, setBranch]       = useState(() => localStorage.getItem(branchKey) || 'main');
+  const [deployTarget, setDeployTarget] = useState('kubernetes');
+  const [viewMode, setViewMode]   = useState('steps');
+  const [autoFixRun, setAutoFixRun] = useState(null);
+  const [prMap, setPrMap]         = useState({});
+  const [webhookToast, setWebhookToast] = useState(null);
   const [launching, setLaunching] = useState(false);
 
   /* Repo preview state */
@@ -278,9 +298,83 @@ export default function Pipeline() {
   const [infoLoading, setInfoLoading] = useState(false);
   const infoTimer = useRef(null);
 
-  /* Run list */
-  const [runs, setRuns]         = useState(HISTORY_RUNS);
-  const [selected, setSelected] = useState(HISTORY_RUNS[0] || null);
+  /* Run list (loaded from backend DB for the authenticated user) */
+  const [runs, setRuns] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyError, setHistoryError] = useState('');
+
+  useEffect(() => {
+    localStorage.setItem(repoKey, repoUrl);
+  }, [repoKey, repoUrl]);
+
+  useEffect(() => {
+    localStorage.setItem(branchKey, branch);
+  }, [branchKey, branch]);
+
+  const loadHistory = useCallback(() => {
+    let active = true;
+    setHistoryLoading(true);
+    setHistoryError('');
+
+    api.getPipelineHistory()
+      .then((res) => {
+        if (!active) return;
+        const rows = Array.isArray(res?.data?.data) ? res.data.data : [];
+        const mapped = rows.map((r) => {
+          const st = r.status === 'completed' ? 'success' : (r.status || 'pending');
+          const mappedLogs = (r.logs || []).map((l) => ({
+            time: l.timestamp || '',
+            agent: l.agent || 'System',
+            msg: l.message || '',
+            level: (l.level || 'info').toLowerCase(),
+          }));
+          return {
+            id: r.pipeline_id,
+            pipeline_number: r.pipeline_number,
+            label: r.pipeline_number ? `#${r.pipeline_number}` : `#${r.pipeline_id.slice(0, 6)}`,
+            _isLive: st === 'running' || st === 'pending',
+            repo: r.repo_name || (r.repo_url || '').replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, ''),
+            branch: r.branch || 'main',
+            status: st,
+            started: r.started_at ? new Date(r.started_at).toLocaleString() : 'just now',
+            startedAtIso: r.started_at || null,
+            dur: formatDuration(r.started_at, r.completed_at),
+            steps: r.steps && Object.keys(r.steps).length ? r.steps : freshSteps(),
+            _logs: mappedLogs,
+            _result: r.result && Object.keys(r.result).length ? r.result : null,
+          };
+        });
+        setRuns(mapped);
+        if (mapped.length > 0) {
+          const first = mapped[0];
+          setSelected(first);
+          setSteps(first.steps || freshSteps());
+          setLiveLogs(first._logs || []);
+          if (first._isLive) activePipeId.current = first.id;
+        } else {
+          setSelected(null);
+          setSteps(freshSteps());
+          setLiveLogs([]);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setRuns([]);
+          setHistoryError(err?.response?.data?.detail || err?.response?.data?.error || 'Failed to load pipelines from server.');
+        }
+      })
+      .finally(() => {
+        if (active) setHistoryLoading(false);
+      });
+
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    const cleanup = loadHistory();
+    return cleanup;
+  }, [userKey, loadHistory]);
   const [steps, setSteps]       = useState(freshSteps());
   const [stepLogs, setStepLogs] = useState({ code_analysis:[], cicd:[], deployment:[], monitoring:[] });
   const [liveLogs, setLiveLogs] = useState([]);
@@ -299,11 +393,9 @@ export default function Pipeline() {
     setInfoLoading(true);
     infoTimer.current = setTimeout(async () => {
       try {
-        const res = await fetch(`http://localhost:8000/api/repo/info?url=${encodeURIComponent(url)}`);
-        if (res.ok) {
-          const data = await res.json();
-          setRepoInfo(data.error ? null : data);
-        }
+        const res = await api.getRepoInfo(url);
+        const data = res?.data;
+        setRepoInfo(data && !data.error ? data : null);
       } catch { setRepoInfo(null); }
       finally { setInfoLoading(false); }
     }, 600);
@@ -324,7 +416,7 @@ export default function Pipeline() {
       }
       if (status === 'success' || status === 'failed') {
         setRuns(prev => prev.map(r => r.id === activePipeId.current
-          ? { ...r, steps: { ...r.steps, [key]: status } } : r));
+          ? { ...r, steps: { ...r.steps, [key]: status }, _logs: [...(r._logs || []), ...(message ? [{ time: new Date().toLocaleTimeString(), agent: agent || key, msg: message, level: 'info' }] : [])] } : r));
       }
     }
 
@@ -336,21 +428,80 @@ export default function Pipeline() {
 
     function onComplete(d) {
       if (d.pipeline_id !== activePipeId.current) return;
+      const pid = activePipeId.current;
+      activePipeId.current = null;
       const success = d.success ?? true;
-      setRuns(prev => prev.map(r => r.id === activePipeId.current
-        ? { ...r, status: success ? 'success' : 'failed', _result: d } : r));
+      const finalSteps = success
+        ? { code_analysis:'success', cicd:'success', deployment:'success', monitoring:'success' }
+        : undefined;
+      setRuns(prev => prev.map(r => r.id === pid
+        ? { ...r, _isLive: false, status: success ? 'success' : 'failed', dur: r.startedAtIso ? formatDuration(r.startedAtIso, new Date().toISOString()) : r.dur, steps: finalSteps || r.steps, _result: d } : r));
       if (!success) {
         setSteps(prev => { const u={...prev}; STEP_ORDER.forEach(k => { if(u[k]==='running') u[k]='failed'; }); return u; });
       } else {
         setSteps({ code_analysis:'success', cicd:'success', deployment:'success', monitoring:'success' });
       }
-      setSelected(prev => prev?.id === activePipeId.current ? { ...prev, status: success?'success':'failed', _result: d } : prev);
+      setSelected(prev => prev?.id === pid ? { ...prev, _isLive: false, status: success?'success':'failed', dur: prev.startedAtIso ? formatDuration(prev.startedAtIso, new Date().toISOString()) : prev.dur, steps: finalSteps || prev.steps, _result: d } : prev);
+      setWebhookToast({
+        success,
+        provider: 'Slack',
+        message: `Pipeline ${success ? 'succeeded' : 'failed'} (${d.repo || 'repository'})`,
+      });
     }
 
     socket.on('pipeline:step', onStep);
     socket.on('log:new', onLog);
     socket.on('pipeline:completed', onComplete);
+
+    // Also connect directly to Python Agent Server WebSocket (ws://localhost:8000/ws)
+    let pyWs = null;
+    try {
+      const token = localStorage.getItem('agentops_token') || '';
+      pyWs = new WebSocket(`${WS_BASE_URL}/ws?token=${encodeURIComponent(token)}`);
+      pyWs.onmessage = (evt) => {
+        try {
+          const pkt = JSON.parse(evt.data);
+          if (pkt.event === 'pipeline:step' && pkt.data) onStep(pkt.data);
+          else if (pkt.event === 'log:new' && pkt.data) onLog(pkt.data);
+          else if (pkt.event === 'pipeline:completed' && pkt.data) onComplete(pkt.data);
+        } catch {}
+      };
+    } catch {}
+
+    // Polling fallback in case WS event is missed
+    const poll = setInterval(async () => {
+      const pid = activePipeId.current;
+      if (!pid || pid.startsWith('live-') || pid.startsWith('h')) return;
+      try {
+        const res = await api.getPipeline(pid);
+        const st = res?.data;
+        if (!st) return;
+        if (st.steps) {
+          setSteps(prev => ({ ...prev, ...st.steps }));
+        }
+        if (Array.isArray(st.logs) && st.logs.length > 0) {
+          setLiveLogs(st.logs.map(l => ({
+            time: l.timestamp || new Date().toLocaleTimeString(),
+            agent: l.agent || 'System',
+            msg: l.message,
+            level: (l.level || 'info').toLowerCase(),
+          })));
+        }
+        if (st.status === 'completed' || st.status === 'failed') {
+          onComplete({
+            pipeline_id: pid,
+            success: st.status === 'completed',
+            repo: st.repo_url,
+            ...st.result,
+          });
+          activePipeId.current = null;
+        }
+      } catch {}
+    }, 1500);
+
     return () => {
+      clearInterval(poll);
+      try { pyWs?.close(); } catch {}
       socket.off('pipeline:step', onStep);
       socket.off('log:new', onLog);
       socket.off('pipeline:completed', onComplete);
@@ -362,9 +513,9 @@ export default function Pipeline() {
     setSelected(run);
     setSteps(run.steps || freshSteps());
     setStepLogs({ code_analysis:[], cicd:[], deployment:[], monitoring:[] });
-    setLiveLogs([]);
+    setLiveLogs(run._logs || []);
     setExpanded({});
-    if (run._isLive) activePipeId.current = run.id;
+    if (run._isLive && run.status === 'running') activePipeId.current = run.id;
   }, []);
 
   /* ── Launch pipeline ─────────────────────────────────────────────────── */
@@ -372,16 +523,14 @@ export default function Pipeline() {
     if (!repoUrl.trim() || launching) return;
     setLaunching(true);
 
-    const repoName = repoInfo?.name || repoUrl.replace('https://github.com/','').split('/').pop() || 'project';
-    const runCount = runs.filter(r => r._isLive).length;
     const tempId   = `live-${Date.now()}`;
-    const runNum   = `#${1024 + runCount}`;
-    const repoPath = repoUrl.replace('https://github.com/','').replace('.git','');
+    const repoPath = repoUrl.trim().replace(/^https?:\/\/github\.com\//,'').replace(/\.git$/,'').replace(/\/+$/,'');
+    const nowIso   = new Date().toISOString();
 
     const newRun = {
-      id: tempId, label: runNum, _isLive: true,
-      repo: repoPath, branch,
-      status: 'running', started: 'just now', dur: '—',
+      id: tempId, label: '#…', _isLive: true,
+      repo: repoPath, branch: branch.trim() || 'main',
+      status: 'running', started: 'just now', startedAtIso: nowIso, dur: '—',
       steps: freshSteps(),
       _repoInfo: repoInfo,
     };
@@ -392,15 +541,21 @@ export default function Pipeline() {
     activePipeId.current = tempId;
 
     try {
-      const res = await api.triggerPipeline({ repo_url: repoUrl.trim(), branch: branch.trim()||'main' });
+      const res = await api.triggerPipeline({ repo_url: repoUrl.trim(), branch: branch.trim()||'main', deploy_target: deployTarget });
       const realId = res?.data?.pipeline_id;
-      if (realId && realId !== tempId) {
+      const pipeNum = res?.data?.pipeline_number;
+      const realLabel = pipeNum ? `#${pipeNum}` : newRun.label;
+      const realRepo = res?.data?.repo_name || repoPath;
+      if (realId) {
         activePipeId.current = realId;
-        setRuns(prev => prev.map(r => r.id === tempId ? { ...r, id: realId } : r));
-        setSelected(prev => prev?.id === tempId ? { ...prev, id: realId } : prev);
+        setRuns(prev => prev.map(r => r.id === tempId ? { ...r, id: realId, pipeline_number: pipeNum, label: realLabel, repo: realRepo } : r));
+        setSelected(prev => prev?.id === tempId ? { ...prev, id: realId, pipeline_number: pipeNum, label: realLabel, repo: realRepo } : prev);
       }
-    } catch {
-      setLiveLogs([{ time:new Date().toLocaleTimeString(), agent:'System', msg:'⚠️ Backend offline — check that Node.js backend (port 5000) and Python agent server (port 8000) are running', level:'warn' }]);
+    } catch (err) {
+      activePipeId.current = null;
+      setRuns(prev => prev.map(r => r.id === tempId ? { ...r, _isLive: false, status: 'failed' } : r));
+      setSelected(prev => prev?.id === tempId ? { ...prev, _isLive: false, status: 'failed' } : prev);
+      setLiveLogs([{ time:new Date().toLocaleTimeString(), agent:'System', msg:`⚠️ Failed to trigger pipeline: ${err?.response?.data?.detail || err?.response?.data?.error || err?.message || 'Backend offline'}`, level:'error' }]);
     }
     setLaunching(false);
   };
@@ -454,6 +609,9 @@ export default function Pipeline() {
 
         {/* Real-time repo preview */}
         <RepoPreview info={repoInfo} loading={infoLoading}/>
+
+        {/* Multi-Cloud Deployment Target Selector */}
+        <CloudSelector value={deployTarget} onChange={setDeployTarget} />
 
         {/* Quick-pick — diverse examples for any user */}
         <div style={{ marginTop:12 }}>
@@ -519,7 +677,21 @@ export default function Pipeline() {
                 </div>
               </button>
             ))}
-            {runs.length === 0 && (
+            {historyLoading && runs.length === 0 && (
+              <div style={{ textAlign:'center', padding:'24px 0', color:'var(--text-muted)', fontSize:'0.78rem', display:'flex', flexDirection:'column', alignItems:'center', gap:8 }}>
+                <Loader2 size={18} color="#3b82f6" style={{ animation:'rotate 1s linear infinite' }}/>
+                Loading pipelines...
+              </div>
+            )}
+            {!historyLoading && historyError && (
+              <div style={{ textAlign:'center', padding:'16px 8px', color:'#fca5a5', fontSize:'0.75rem', background:'rgba(239,68,68,0.08)', border:'1px solid rgba(239,68,68,0.2)', borderRadius:8 }}>
+                <div style={{ marginBottom:8 }}>{historyError}</div>
+                <button onClick={loadHistory} className="btn btn-secondary btn-sm" style={{ fontSize:'0.7rem', padding:'4px 10px' }}>
+                  <RefreshCw size={11}/> Retry
+                </button>
+              </div>
+            )}
+            {!historyLoading && !historyError && runs.length === 0 && (
               <div style={{ textAlign:'center', padding:'24px 0', color:'var(--text-muted)', fontSize:'0.78rem' }}>
                 No runs yet.<br/>Launch a pipeline above!
               </div>
@@ -563,18 +735,104 @@ export default function Pipeline() {
             {/* Pipeline Output & Deployment Card */}
             <ResultCard run={selectedRun}/>
 
-            {/* Step rows */}
-            <div style={{ display:'flex', flexDirection:'column', gap:10 }}>
-              {STEPS_META.map(s => (
-                <StepRow
-                  key={s.key} step={s}
-                  status={selectedRun._isLive ? steps[s.key] : (selectedRun.steps?.[s.key]||'idle')}
-                  messages={selectedRun._isLive ? stepLogs[s.key] : []}
-                  expanded={!!expanded[s.key]}
-                  onToggle={() => setExpanded(e => ({ ...e, [s.key]: !e[s.key] }))}
-                />
-              ))}
+            {/* AI Auto-Fix Banner for failed runs */}
+            {selectedRun.status === 'failed' && (
+              <div style={{
+                padding: '14px 18px', borderRadius: 14,
+                background: 'linear-gradient(135deg, rgba(139,92,246,0.12), rgba(59,130,246,0.08))',
+                border: '1px solid rgba(139,92,246,0.35)',
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12,
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <Bot size={20} color="#c4b5fd" />
+                  <div>
+                    <div style={{ fontWeight: 700, fontSize: '0.88rem', color: '#e9d5ff' }}>
+                      🤖 AI Auto-Fix Available
+                    </div>
+                    <div style={{ fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                      {prMap[selectedRun.id]
+                        ? `PR #${prMap[selectedRun.id].pr_number} opened automatically`
+                        : 'Self-healing agent can generate a code patch and open a GitHub PR'}
+                    </div>
+                  </div>
+                </div>
+                {prMap[selectedRun.id] ? (
+                  <a
+                    href={prMap[selectedRun.id].pr_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{
+                      display: 'inline-flex', alignItems: 'center', gap: 6,
+                      padding: '8px 14px', borderRadius: 9, fontSize: '0.78rem', fontWeight: 700,
+                      background: 'rgba(16,185,129,0.2)', border: '1px solid rgba(16,185,129,0.4)', color: '#34d399',
+                    }}
+                  >
+                    <GitPullRequest size={14} /> PR #{prMap[selectedRun.id].pr_number} Created ↗
+                  </a>
+                ) : (
+                  <button
+                    onClick={() => setAutoFixRun(selectedRun)}
+                    style={{
+                      display: 'inline-flex', alignItems: 'center', gap: 7,
+                      padding: '8px 16px', borderRadius: 9, fontSize: '0.8rem', fontWeight: 700,
+                      background: 'linear-gradient(135deg, #8b5cf6, #3b82f6)', color: '#fff',
+                      boxShadow: '0 4px 14px rgba(139,92,246,0.35)',
+                    }}
+                  >
+                    <Bot size={15} /> Fix &amp; Open PR
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Step View vs DAG View Toggle */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+                Pipeline Execution Graph
+              </span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  onClick={() => setViewMode('steps')}
+                  style={{
+                    display: 'inline-flex', alignItems: 'center', gap: 5,
+                    padding: '5px 12px', borderRadius: 8, fontSize: '0.74rem', fontWeight: 600,
+                    background: viewMode === 'steps' ? 'rgba(59,130,246,0.18)' : 'rgba(255,255,255,0.04)',
+                    border: `1px solid ${viewMode === 'steps' ? 'rgba(59,130,246,0.4)' : 'var(--border)'}`,
+                    color: viewMode === 'steps' ? '#93c5fd' : 'var(--text-muted)',
+                  }}
+                >
+                  <ListChecks size={13} /> Step List
+                </button>
+                <button
+                  onClick={() => setViewMode('dag')}
+                  style={{
+                    display: 'inline-flex', alignItems: 'center', gap: 5,
+                    padding: '5px 12px', borderRadius: 8, fontSize: '0.74rem', fontWeight: 600,
+                    background: viewMode === 'dag' ? 'rgba(59,130,246,0.18)' : 'rgba(255,255,255,0.04)',
+                    border: `1px solid ${viewMode === 'dag' ? 'rgba(59,130,246,0.4)' : 'var(--border)'}`,
+                    color: viewMode === 'dag' ? '#93c5fd' : 'var(--text-muted)',
+                  }}
+                >
+                  <Network size={13} /> DAG View
+                </button>
+              </div>
             </div>
+
+            {viewMode === 'dag' ? (
+              <PipelineDAG steps={selectedRun._isLive ? steps : (selectedRun.steps || {})} />
+            ) : (
+              <div style={{ display:'flex', flexDirection:'column', gap:10 }}>
+                {STEPS_META.map(s => (
+                  <StepRow
+                    key={s.key} step={s}
+                    status={selectedRun._isLive ? steps[s.key] : (selectedRun.steps?.[s.key]||'idle')}
+                    messages={selectedRun._isLive ? stepLogs[s.key] : []}
+                    expanded={!!expanded[s.key]}
+                    onToggle={() => setExpanded(e => ({ ...e, [s.key]: !e[s.key] }))}
+                  />
+                ))}
+              </div>
+            )}
 
             {/* Live log terminal */}
             <div className="glass-card" style={{ padding:'18px 22px' }}>
@@ -630,6 +888,24 @@ export default function Pipeline() {
           </div>
         )}
       </div>
+
+      <AutoFixPanel
+        open={!!autoFixRun}
+        onClose={() => setAutoFixRun(null)}
+        run={autoFixRun}
+        onPrCreated={(pr) => {
+          if (autoFixRun) setPrMap(m => ({ ...m, [autoFixRun.id]: pr }));
+        }}
+      />
+
+      <WebhookNotifier
+        notification={webhookToast}
+        onDismiss={() => setWebhookToast(null)}
+        onRollback={() => {
+          setWebhookToast(null);
+          alert('One-click Rollback initiated for deployment!');
+        }}
+      />
     </div>
   );
 }

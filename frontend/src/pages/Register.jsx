@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { Bot, Mail, Lock, Eye, EyeOff, User, ArrowRight, Check } from 'lucide-react';
+import { api } from '../services/api';
 
 const PLANS = [
   { id: 'free', label: 'Free', desc: '5 pipelines/month', color: 'var(--text-secondary)' },
@@ -67,11 +68,17 @@ export default function Register() {
     if (form.password.length < 6) { setError('Password must be at least 6 characters.'); return; }
 
     setLoading(true);
-    await new Promise(r => setTimeout(r, 1600));
-    setLoading(false);
-    localStorage.setItem('agentops_user', JSON.stringify({ email: form.email, name: form.name, plan: form.plan }));
-    setStep(2);
-    setTimeout(() => navigate('/dashboard'), 2500);
+    try {
+      const res = await api.register({ name: form.name.trim(), email: form.email.trim(), password: form.password, plan: form.plan });
+      localStorage.setItem('agentops_token', res.data.token);
+      localStorage.setItem('agentops_user', JSON.stringify(res.data.user));
+      setLoading(false);
+      setStep(2);
+      setTimeout(() => navigate('/dashboard'), 1800);
+    } catch (err) {
+      setLoading(false);
+      setError(err?.response?.data?.detail || err?.response?.data?.error || 'Registration failed. Please try again.');
+    }
   };
 
   /* ── SUCCESS ── */

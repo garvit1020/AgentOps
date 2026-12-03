@@ -48,6 +48,39 @@
   --transition: 0.25s cubic-bezier(0.4,0,0.2,1);
 }
 
+[data-theme="midnight-neon"] {
+  --bg-base:      #020817;
+  --bg-darkest:   #030d1a;
+  --bg-dark:      #061023;
+  --bg-card:      rgba(6, 16, 35, 0.85);
+  --blue:         #3b82f6;
+  --blue-light:   #60a5fa;
+  --cyan:         #06b6d4;
+  --border-blue:  rgba(59,130,246,0.25);
+}
+
+[data-theme="deep-space-purple"] {
+  --bg-base:      #0d0221;
+  --bg-darkest:   #12052e;
+  --bg-dark:      #19093c;
+  --bg-card:      rgba(25, 9, 60, 0.84);
+  --blue:         #8b5cf6;
+  --blue-light:   #c4b5fd;
+  --cyan:         #ec4899;
+  --border-blue:  rgba(139,92,246,0.32);
+}
+
+[data-theme="solarized-dark"] {
+  --bg-base:      #002b36;
+  --bg-darkest:   #00212b;
+  --bg-dark:      #073642;
+  --bg-card:      rgba(7, 54, 66, 0.88);
+  --blue:         #f59e0b;
+  --blue-light:   #fcd34d;
+  --cyan:         #10b981;
+  --border-blue:  rgba(245,158,11,0.3);
+}
+
 /* ═══════════════════════════════════════════════
    RESET & BASE
 ═══════════════════════════════════════════════ */
@@ -62,6 +95,7 @@ body {
   line-height: 1.6;
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
+  transition: background-color 0.4s ease, color 0.4s ease;
 }
 
 a { text-decoration: none; color: inherit; }

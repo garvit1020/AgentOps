@@ -1,17 +1,21 @@
 import React from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import {
-  Bot, LayoutDashboard, GitBranch, Cpu, Server,
-  Activity, TerminalSquare, LogOut, ChevronRight, Settings
+  Bot, LayoutDashboard, GitBranch, History, Cpu, Server,
+  Activity, TerminalSquare, LogOut, ChevronRight, Settings,
+  DollarSign, Users
 } from 'lucide-react';
 
 const NAV = [
-  { path: '/dashboard',   label: 'Dashboard',   icon: LayoutDashboard, badge: null },
-  { path: '/pipeline',    label: 'Pipeline',     icon: GitBranch,       badge: null },
-  { path: '/agents',      label: 'AI Agents',    icon: Cpu,             badge: '5' },
+  { path: '/dashboard',        label: 'Dashboard',        icon: LayoutDashboard, badge: null },
+  { path: '/pipeline',         label: 'Create Pipeline',  icon: GitBranch,       badge: null },
+  { path: '/pipeline-history', label: 'Pipeline History', icon: History,         badge: null },
+  { path: '/agents',           label: 'AI Agents',        icon: Cpu,             badge: '5' },
   { path: '/deployments', label: 'Deployments',  icon: Server,          badge: null },
   { path: '/monitoring',  label: 'Monitoring',   icon: Activity,        badge: null },
-  { path: '/logs',        label: 'Logs',         icon: TerminalSquare,  badge: null },
+  { path: '/finops',      label: 'FinOps AI',    icon: DollarSign,      badge: 'AI' },
+  { path: '/logs',        label: 'Logs & Shell', icon: TerminalSquare,  badge: null },
+  { path: '/team',        label: 'Team & RBAC',  icon: Users,           badge: null },
   { path: '/settings',    label: 'Settings',     icon: Settings,        badge: null },
 ];
 
@@ -22,6 +26,7 @@ export default function Sidebar() {
   const initials = (user.name || 'D').slice(0, 2).toUpperCase();
 
   const handleLogout = () => {
+    localStorage.removeItem('agentops_token');
     localStorage.removeItem('agentops_user');
     navigate('/login');
   };

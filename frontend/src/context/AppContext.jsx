@@ -10,23 +10,16 @@ const AppContext = createContext(null);
 export function AppProvider({ children }) {
   const raw  = localStorage.getItem('agentops_user');
   const [user, setUser] = useState(raw ? JSON.parse(raw) : null);
+  const projKey = `agentops_projects_${user?.id || user?.email || 'guest'}`;
 
-  /* ── Saved repos / projects ── */
-  const storedProjects = localStorage.getItem('agentops_projects');
-  const [projects, setProjects] = useState(storedProjects ? JSON.parse(storedProjects) : [
-    { id: 1, name: 'AgentOps',     url: 'https://github.com/garvit1020/AgentOps', branch: 'main',    addedAt: new Date().toISOString(), lastRun: '2h ago',    runs: 12, status: 'success' },
-    { id: 2, name: 'React Demo',   url: 'https://github.com/facebook/react',      branch: 'main',    addedAt: new Date().toISOString(), lastRun: '1d ago',    runs: 3,  status: 'success' },
-    { id: 3, name: 'Next.js App',  url: 'https://github.com/vercel/next.js',      branch: 'canary',  addedAt: new Date().toISOString(), lastRun: 'Never',     runs: 0,  status: 'idle'    },
-  ]);
+  /* ── Saved repos / projects (scoped per user) ── */
+  const storedProjects = localStorage.getItem(projKey);
+  const [projects, setProjects] = useState(storedProjects ? JSON.parse(storedProjects) : []);
 
   /* ── Live pipeline state ── */
   const [activePipeline, setActivePipeline] = useState(null);
   const [pipelineStep,   setPipelineStep]   = useState(0);
-  const [notifications,  setNotifications]  = useState([
-    { id: 1, msg: 'Pipeline #1024 completed successfully', time: '2m ago',  color: '#10b981', read: false },
-    { id: 2, msg: 'Code Analysis score: 91/100',           time: '5m ago',  color: '#3b82f6', read: false },
-    { id: 3, msg: 'Deployed agentops:v1.2.0 to K8s',       time: '8m ago',  color: '#8b5cf6', read: false },
-  ]);
+  const [notifications,  setNotifications]  = useState([]);
   const [wsConnected, setWsConnected] = useState(socket.connected);
 
   /* ── Socket wiring ── */
@@ -60,8 +53,8 @@ export function AppProvider({ children }) {
 
   /* ── Save projects to localStorage on change ── */
   useEffect(() => {
-    localStorage.setItem('agentops_projects', JSON.stringify(projects));
-  }, [projects]);
+    localStorage.setItem(projKey, JSON.stringify(projects));
+  }, [projKey, projects]);
 
   /* ── Add project ── */
   const addProject = useCallback((url, branch = 'main') => {

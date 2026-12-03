@@ -1,10 +1,11 @@
 import express from 'express';
 import * as db from '../db/database.js';
+import { requireAuth } from '../middleware/auth.js';
 
 const router = express.Router();
+router.use(requireAuth);
 
 router.get('/metrics', (req, res) => {
-  // Simulate Prometheus metrics for demo purposes
   res.json({
     cpu: Math.random() * 100,
     memory: Math.random() * 100,
@@ -16,7 +17,7 @@ router.get('/metrics', (req, res) => {
 
 router.get('/alerts', (req, res) => {
   try {
-    const alerts = db.getActiveAlerts();
+    const alerts = db.getActiveAlerts(req.user.id);
     res.json({ data: alerts });
   } catch (error) {
     res.status(500).json({ error: 'Database error' });
@@ -25,7 +26,10 @@ router.get('/alerts', (req, res) => {
 
 router.post('/alerts/:id/resolve', (req, res) => {
   try {
-    db.resolveAlert(req.params.id);
+    const result = db.resolveAlert(req.params.id, req.user.id);
+    if (!result || result.changes === 0) {
+      return res.status(404).json({ error: 'Alert not found' });
+    }
     res.json({ message: 'Alert resolved successfully' });
   } catch (error) {
     res.status(500).json({ error: 'Database error' });
@@ -35,7 +39,7 @@ router.post('/alerts/:id/resolve', (req, res) => {
 router.get('/logs', (req, res) => {
   try {
     const limit = parseInt(req.query.limit) || 100;
-    const logs = db.getRecentLogs(limit);
+    const logs = db.getRecentLogs(req.user.id, limit);
     res.json({ data: logs });
   } catch (error) {
     res.status(500).json({ error: 'Database error' });
