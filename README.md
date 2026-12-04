@@ -1,4 +1,4 @@
-# 🤖 AgentOps — Intelligent DevOps Automation with Agentic AI
+#  AgentOps — Intelligent DevOps Automation with Agentic AI
 
 > AI-powered DevOps platform that automates the complete software delivery lifecycle using five specialized LangGraph agents.
 
@@ -12,7 +12,7 @@
 
 ---
 
-## 📋 Table of Contents
+##  Table of Contents
 - [Overview](#overview)
 - [System Architecture](#system-architecture)
 - [AI Agents](#ai-agents)
@@ -79,11 +79,11 @@ Monitoring Agent → watches Prometheus/Grafana metrics
 
 | Agent | Responsibility | Weight |
 |-------|---------------|--------|
-| 🧠 **Orchestrator** | Coordinates all agents, manages the LangGraph workflow | 20% |
-| 🔍 **Code Analysis** | Analyzes code quality, security, dependencies using LLM | 20% |
-| 🔁 **CI/CD** | Triggers GitHub Actions, monitors build & test pipeline | 25% |
-| 🐳 **Deployment** | Builds Docker image, pushes to registry, deploys to K8s | 20% |
-| 📊 **Monitoring & Recovery** | Watches Prometheus metrics, detects failures, AI-based fixes | 15% |
+|  **Orchestrator** | Coordinates all agents, manages the LangGraph workflow | 20% |
+|  **Code Analysis** | Analyzes code quality, security, dependencies using LLM | 20% |
+|  **CI/CD** | Triggers GitHub Actions, monitors build & test pipeline | 25% |
+|  **Deployment** | Builds Docker image, pushes to registry, deploys to K8s | 20% |
+| **Monitoring & Recovery** | Watches Prometheus metrics, detects failures, AI-based fixes | 15% |
 
 ---
 
@@ -137,11 +137,11 @@ docker-compose down
 **Services will be available at:**
 | Service | URL |
 |---------|-----|
-| 🖥️ Dashboard | http://localhost:3000 |
-| ⚙️ Backend API | http://localhost:5000 |
-| 🤖 Agent API | http://localhost:8000 |
-| 📊 Grafana | http://localhost:3001 (admin/agentops123) |
-| 🔥 Prometheus | http://localhost:9090 |
+| Dashboard | http://localhost:3000 |
+| Backend API | http://localhost:5000 |
+| Agent API | http://localhost:8000 |
+| Grafana | http://localhost:3001 (admin/agentops123) |
+| Prometheus | http://localhost:9090 |
 
 ### 3. Option B — Run Services Locally
 
@@ -271,12 +271,12 @@ Configure GitHub webhook → `http://your-server/api/webhook/github`
 
 ### Watch Real-Time Progress
 The dashboard shows live updates as each agent runs:
-1. 🔍 Code Analysis (LLM analyzes repo)
-2. 🔁 CI/CD Pipeline (GitHub Actions)
-3. 🐳 Docker Build & Push
-4. ☸️ Kubernetes Deployment
-5. 📊 Monitoring active
-6. 🔄 Auto-recovery if failure detected
+1.  Code Analysis (LLM analyzes repo)
+2.  CI/CD Pipeline (GitHub Actions)
+3.  Docker Build & Push
+4.  Kubernetes Deployment
+5.  Monitoring active
+6.  Auto-recovery if failure detected
 
 ---
 
@@ -328,4 +328,4 @@ kubectl apply -f ../kubernetes/
 
 ---
 
-*Built with ❤️ using LangGraph, LangChain, Groq, React, Node.js, Docker, Kubernetes, and Terraform*
+
