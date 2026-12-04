@@ -1,9 +1,10 @@
 import axios from 'axios';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:8000/api';
+export const API_ORIGIN = API_BASE_URL.replace(/\/api\/?$/, '');
 export const WS_BASE_URL =
   import.meta.env.VITE_WS_URL ||
-  API_BASE_URL.replace(/\/api\/?$/, '').replace(/^http/, 'ws');
+  API_ORIGIN.replace(/^http/, 'ws');
 
 const apiClient = axios.create({
   baseURL: API_BASE_URL,

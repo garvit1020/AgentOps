@@ -3,6 +3,7 @@ import { Terminal } from 'xterm';
 import { FitAddon } from 'xterm-addon-fit';
 import 'xterm/css/xterm.css';
 import { TerminalSquare, Wifi, WifiOff, Trash2 } from 'lucide-react';
+import { WS_BASE_URL } from '../services/api';
 
 function simulateCommand(cmd) {
   const c = cmd.trim();
@@ -87,7 +88,7 @@ export default function LiveTerminal() {
     // Attempt WebSocket connection
     let ws;
     try {
-      ws = new WebSocket('ws://localhost:8000/ws/terminal');
+      ws = new WebSocket(`${WS_BASE_URL}/ws/terminal`);
       ws.onopen = () => {
         setWsConnected(true);
         term.writeln('\x1b[32m● Connected to backend terminal stream (/ws/terminal)\x1b[0m');

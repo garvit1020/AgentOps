@@ -6,7 +6,7 @@ import {
   FileCode2, Shield, Zap, Package, AlertCircle,
   Bot, Network, ListChecks, GitPullRequest
 } from 'lucide-react';
-import { api, WS_BASE_URL } from '../services/api';
+import { api, API_ORIGIN, WS_BASE_URL } from '../services/api';
 import { socket } from '../services/websocket';
 import AutoFixPanel from '../components/AutoFixPanel';
 import PipelineDAG from '../components/PipelineDAG';
@@ -155,7 +155,7 @@ function ResultCard({ run }) {
     code_score:   run.status === 'failed' ? 62 : 94,
     build_number: run.label ? run.label.replace('#','') : '1024',
     image:        run.status === 'failed' ? null : `${cleanRepo}:v1.0.4`,
-    endpoint:     run.status === 'failed' ? null : `http://localhost:8000/live/${cleanRepo}?repo=${encodeURIComponent(run.repo || cleanRepo)}`,
+    endpoint:     run.status === 'failed' ? null : `${API_ORIGIN}/live/${cleanRepo}?repo=${encodeURIComponent(run.repo || cleanRepo)}`,
     namespace:    'agentops',
     pods:         run.status === 'failed' ? '0/2' : '2/2',
     tests:        run.status === 'failed' ? '31/45' : '48/48',

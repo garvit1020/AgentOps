@@ -38,10 +38,13 @@ if JWT_SECRET == "agentops-dev-jwt-secret-key":
 CORS_ORIGINS_RAW = os.getenv("CORS_ORIGINS", "*").strip()
 CORS_ORIGINS = ["*"] if CORS_ORIGINS_RAW == "*" else [o.strip() for o in CORS_ORIGINS_RAW.split(",") if o.strip()]
 GROQ_OK      = bool(GROQ_KEY and GROQ_KEY not in ("your_groq_api_key_here", ""))
+PUBLIC_API_URL = os.getenv("PUBLIC_API_URL", os.getenv("RENDER_EXTERNAL_URL", "http://localhost:8000")).rstrip("/")
+FRONTEND_URL   = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
 DB_PATH      = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend", "agentops.db"))
 
 # ─── Auth & Shared SQLite helpers ────────────────────────────────────────────
 def get_db():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -710,7 +713,7 @@ async def _execute_pipeline(pipeline_id: str, repo_url: str, branch: str):
     await asyncio.sleep(2)
 
     clean_slug = re.sub(r"[^a-z0-9-]", "-", repo_name.lower()).strip("-") or "app"
-    endpoint = f"http://localhost:8000/live/{clean_slug}?repo={owner}/{repo_name}"
+    endpoint = f"{PUBLIC_API_URL}/live/{clean_slug}?repo={owner}/{repo_name}"
     deploy_status = {
         "image_name":      img,
         "image_tag":       tag,
@@ -1649,7 +1652,7 @@ async def share_pipeline_report(pipeline_id: str, user: dict = Depends(get_curre
     token = uuid.uuid4().hex[:10]
     return {
         "pipeline_id": pipeline_id,
-        "share_url": f"http://localhost:3000/pipeline?report={pipeline_id}&token={token}",
+        "share_url": f"{FRONTEND_URL}/pipeline?report={pipeline_id}&token={token}",
         "expires_in": "7d",
     }
 
@@ -1741,7 +1744,7 @@ async def live_app_preview(repo_slug: str, repo: str = ""):
     <div class="actions">
       <a class="btn" href="{gh_url}" target="_blank" rel="noreferrer">View Source on GitHub ↗</a>
       {homepage_btn}
-      <a class="btn secondary" href="http://localhost:3000/pipeline">← Back to AgentOps Pipeline</a>
+      <a class="btn secondary" href="{FRONTEND_URL}/pipeline">← Back to AgentOps Pipeline</a>
     </div>
   </div>
 </body>
